@@ -1,0 +1,3055 @@
+<!doctype html>
+<!--
+  BRWD. Coffee House: online ordering + cafe inventory system
+  ------------------------------------------------------------
+  Files:  index.html    page layout + everything you see and click (this file)
+          styles.css    all the styling, light + dark themes
+          brwd-core.js  database tables, demo data, every action + permission check
+          ../server.js  the Node server that stores everything in data/brwd.db
+
+  Roles:  guest     browse only; ordering asks them to log in
+          customer  order (pickup or delivery), vouchers, points, member QR
+          staff     counter, order queue, stock (in sacks/cartons/boxes), purchases,
+                    and requests to the admin
+          admin     oversees staff: approves requests, reverses/deletes records,
+                    manages menu, items, suppliers and accounts
+
+  The script below is split into numbered sections; each has a short note.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BRWD.</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%233B2418'/%3E%3Cpath d='M9 17h20v6a10 10 0 0 1-20 0z' fill='%23C8813A'/%3E%3Cpath d='M29 19h2.5a4 4 0 0 1 0 8H28' fill='none' stroke='%23C8813A' stroke-width='2.6'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700&display=swap"
+    />
+    <link rel="stylesheet" href="styles.css" />
+    <script>
+      /* THEME (runs before the page draws): use the saved light/dark choice, or the device setting */
+      (function () {
+        var t;
+        try {
+          t = localStorage.getItem('brwd-theme');
+        } catch (e) {}
+        if (t !== 'light' && t !== 'dark')
+          t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        document.documentElement.dataset.theme = t;
+      })();
+    </script>
+    <script src="brwd-core.js"></script>
+    <script src="vendor/qrcode.js"></script>
+  </head>
+  <body>
+    <!-- TOP BAR: logo, menu links (filled in per role), account area, theme switch -->
+    <header>
+      <!-- prettier-ignore -->
+      <a class="logo" id="logo" href="#">
+        <svg width="38" height="38" viewBox="0 0 40 40" aria-hidden="true"><path d="M9 17h20v6a10 10 0 0 1-20 0z" fill="#C8813A"/><path d="M29 19h2.5a4 4 0 0 1 0 8H28" fill="none" stroke="#C8813A" stroke-width="2.6"/><path d="M6 34h26" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity=".85"/><path d="M15 6c-2 3 2 4 0 7M21 5c-2 3 2 4 0 7" stroke="currentColor" opacity=".55" stroke-width="2.2" fill="none" stroke-linecap="round"/></svg>
+        <span><b>BRWD<i>.</i></b><small>Slow coffee · warm cups</small></span>
+      </a>
+      <nav id="nav" aria-label="Main"></nav>
+      <div id="acct"></div>
+      <button id="themebtn" type="button" aria-label="Switch theme" title="Switch theme">
+        <svg
+          class="moon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" />
+        </svg>
+        <svg
+          class="sun"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="4" />
+          <path
+            d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+          />
+        </svg>
+      </button>
+    </header>
+    <!-- PAGE CONTENT: the script draws the current page in here -->
+    <main id="app"><div class="empty" style="padding-top: 120px">Brewing…</div></main>
+    <!-- FOOTER: contact details, on every page -->
+    <footer id="foot">
+      <div class="fwrap">
+        <div class="fbrand">
+          <b>BRWD<i>.</i></b> Coffee House<span>Slow coffee, warm cups.</span>
+        </div>
+        <div class="fcontact">
+          <span class="flabel">Contact us</span>
+          <a href="mailto:brwd.co@gmail.com">brwd.co@gmail.com</a>
+        </div>
+        <div class="fcopy">© 2026 BRWD. Coffee House</div>
+      </div>
+    </footer>
+    <!-- POP-UPS: one shared dialog window, the bottom toast, and top-right notifications -->
+    <dialog id="dlg"></dialog>
+    <div id="toast" role="status"></div>
+    <div id="notes" aria-live="polite"></div>
+    <div id="modechip" hidden></div>
+
+    <!-- APP LOGIC -->
+    <script>
+      'use strict';
+      // ====================================================================
+      // 1. SETUP & HELPERS
+      // Where: used everywhere
+      // Shortcuts ($, esc, peso, dates), the toast and notification pop-ups.
+      // ====================================================================
+      const $ = (s) => document.querySelector(s);
+      const $$ = (s) => [...document.querySelectorAll(s)];
+      const esc = (s) =>
+        String(s == null ? '' : s).replace(
+          /[&<>"']/g,
+          (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+        );
+      const peso = (n) =>
+        '₱' + Number(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const when = (t) =>
+        new Date(t).toLocaleString('en-PH', {
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        });
+      const ago = (t) => {
+        const m = Math.round((Date.now() - t) / 60000);
+        return m < 1
+          ? 'just now'
+          : m < 60
+            ? m + ' min ago'
+            : m < 1440
+              ? Math.round(m / 60) + ' hr ago'
+              : when(t);
+      };
+      const q3 = (n) => Math.round(Number(n) * 1000) / 1000;
+      // amounts in the units people measure with: 0.018 kg -> 18 g, 0.22 L -> 220 mL, 1 pcs -> 1 pc
+      const SMALL = { kg: ['g', 1000], L: ['mL', 1000] };
+      const unitFactor = (unit) => (SMALL[unit] ? SMALL[unit][1] : 1);
+      const smallUnit = (unit) => (SMALL[unit] ? SMALL[unit][0] : unit);
+      function amt(q, unit) {
+        q = q3(q);
+        if (SMALL[unit] && Math.abs(q) < 1) return q3(q * SMALL[unit][1]) + ' ' + SMALL[unit][0];
+        if (unit === 'pcs') return q + (q === 1 ? ' pc' : ' pcs');
+        return q + ' ' + unit;
+      }
+      const isToday = (t) => new Date(t).toDateString() === new Date().toDateString();
+      const hash = () => (location.hash || '').slice(1);
+      const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+      const byId = (list, id) => (list || []).find((x) => String(x.id) === String(id));
+      const plural = (word, n) => (n === 1 ? word : /(s|x|ch|sh)$/.test(word) ? word + 'es' : word + 's');
+      const GKEY = 'brwd-guest';
+
+      function toast(m) {
+        const t = $('#toast');
+        t.textContent = m;
+        t.className = 'show';
+        clearTimeout(toast.t);
+        toast.t = setTimeout(() => (t.className = ''), 2800);
+      }
+      function notify(title, body, kind) {
+        const e = document.createElement('div');
+        e.className = 'note ' + (kind || '');
+        e.innerHTML = '<b>' + esc(title) + '</b><span>' + esc(body) + '</span>';
+        $('#notes').appendChild(e);
+        setTimeout(() => {
+          e.classList.add('bye');
+          setTimeout(() => e.remove(), 300);
+        }, 4200);
+      }
+
+      // ====================================================================
+      // 2. ICONS
+      // Where: buttons, cards and alerts
+      // Small inline SVG icons, so the site needs no image files.
+      // ====================================================================
+      const svg = (d, size, extra) =>
+        `<svg width="${size || 18}" height="${size || 18}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra || ''}>${d}</svg>`;
+      const I = {
+        lock: svg(
+          '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+          14,
+          'class="lk"',
+        ),
+        lockBig: svg(
+          '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+          22,
+        ),
+        cart: svg(
+          '<path d="M3 4h2.2l2.3 11.2a1.5 1.5 0 0 0 1.5 1.2h8.7a1.5 1.5 0 0 0 1.5-1.1L21 8H6.3"/><circle cx="9.5" cy="20" r="1.4"/><circle cx="17.5" cy="20" r="1.4"/>',
+          20,
+        ),
+        qr: svg(
+          '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3h-3zM20 14v1M14 20h1M17 17h4v4h-4M6 6h1M17 6h1M6 17h1"/>',
+          18,
+        ),
+        scan: svg(
+          '<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M4 12h16"/>',
+          16,
+        ),
+        exit: svg('<path d="M15 18l-6-6 6-6"/>', 16),
+        bean: '<svg viewBox="0 0 24 24" aria-hidden="true"><g transform="rotate(30 12 12)"><ellipse cx="12" cy="12" rx="7" ry="10" fill="#C8813A"/><path d="M13 3C8 8 16 16 11 21" stroke="#3B2418" stroke-width="1.8" fill="none" stroke-linecap="round"/></g></svg>',
+        star: svg('<path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/>', 20),
+        gift: svg(
+          '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13M19 12v9H5v-9M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8s1-5 4.5-5a2.5 2.5 0 0 1 0 5"/>',
+          20,
+        ),
+        bag: svg('<path d="M6 7h12l1 14H5z"/><path d="M9 7a3 3 0 0 1 6 0"/>', 20),
+        bike: svg(
+          '<circle cx="5.5" cy="17" r="3.5"/><circle cx="18.5" cy="17" r="3.5"/><path d="M5.5 17l4-8h5l4 8M9.5 9L8 6H5.5M14.5 9l-2 5"/>',
+          20,
+        ),
+        info: svg(
+          '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+          18,
+          'style="flex:none;margin-top:1px"',
+        ),
+        key: svg('<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/>', 14),
+        send: svg('<path d="M22 2L11 13M22 2l-7 20-4-9-9-4z"/>', 14),
+        check: svg('<path d="M20 6L9 17l-5-5"/>', 16),
+      };
+
+      // ====================================================================
+      // 3. DRINK ILLUSTRATIONS
+      // Where: menu cards, counter, cart, hero, login screen
+      // Draws each drink (hot cup, iced glass, frappe) as SVG. Admins pick a
+      // style when adding a drink, or upload a photo instead.
+      // ====================================================================
+      const ART_STYLES = [
+        ['latte', 'Hot latte'],
+        ['cappuccino', 'Cappuccino'],
+        ['espresso', 'Espresso shot'],
+        ['mocha', 'Hot mocha with cream'],
+        ['iced', 'Iced latte'],
+        ['macchiato', 'Iced caramel macchiato'],
+        ['coldbrew', 'Cold brew'],
+        ['sweetcream', 'Sweet cream cold brew'],
+        ['matcha', 'Iced matcha'],
+        ['frappe', 'Frappe'],
+      ];
+      const ARTC = {};
+      function drinkSVG(style) {
+        const P = {
+          latte: { k: 'hot', liq: '#C99A6B', top: 'heart' },
+          cappuccino: { k: 'hot', liq: '#EAD6BA', top: 'cocoa' },
+          espresso: { k: 'hot', liq: '#5A3220', top: 'crema', small: 1 },
+          mocha: { k: 'hot', liq: '#7A4A30', top: 'cream' },
+          iced: { k: 'glass', s: ['#F2E6D4', '#EEDDC6', '#B07A50', '#8A5A3B'] },
+          macchiato: { k: 'glass', s: ['#F5EBDB', '#F1E2CC', '#6B3E25', '#C98A42'], drizzle: 1 },
+          coldbrew: { k: 'glass', s: ['#5A3622', '#45291A', '#2E1A10', '#24140C'] },
+          sweetcream: { k: 'glass', s: ['#F8EFE1', '#EAD5B5', '#4A2C1C', '#2A170E'] },
+          matcha: { k: 'glass', s: ['#F2F3E4', '#E5EBD0', '#93B870', '#6E9650'] },
+          frappe: { k: 'frappe', s: ['#A27252', '#8E5F40', '#7A4E35', '#6B4430'] },
+        }[style] || { k: 'hot', liq: '#C99A6B', top: 'heart' };
+        const bg = '<defs>';
+        let body = '';
+        if (P.k === 'hot') {
+          let top = '';
+          if (P.top === 'heart')
+            top = `<ellipse cx='100' cy='93' rx='33' ry='6.2' fill='none' stroke='#E3C49D' stroke-width='2' opacity='.7'/><path d='M100 101c-15-6-19-13-10-16 4-1 8 0 10 4 2-4 6-5 10-4 9 3 5 10-10 16z' fill='#F8EBD8'/>`;
+          if (P.top === 'cocoa')
+            top =
+              `<ellipse cx='100' cy='93' rx='46' ry='9' fill='none' stroke='#B98457' stroke-width='3'/>` +
+              [
+                [86, 91],
+                [96, 95],
+                [108, 90],
+                [114, 96],
+                [92, 97],
+                [104, 92],
+                [100, 89],
+                [118, 92],
+                [82, 95],
+              ]
+                .map((p) => `<circle cx='${p[0]}' cy='${p[1]}' r='1.5' fill='#7A4A30'/>`)
+                .join('');
+          if (P.top === 'crema')
+            top = `<ellipse cx='100' cy='93' rx='37' ry='7' fill='#B27848' opacity='.85'/><ellipse cx='92' cy='91' rx='10' ry='2' fill='#D9A877' opacity='.8'/>`;
+          if (P.top === 'cream')
+            top = `<path d='M68 93c-3-11 9-16 16-11 2-12 24-13 28-1 7-5 20 0 17 12z' fill='#FFF8EE' stroke='#E6D3BC' stroke-width='1.5'/><path d='M76 86c6-5 10 3 16-2s10 3 16-2 10 3 14-1' stroke='#5A3220' stroke-width='2.6' fill='none' stroke-linecap='round'/>`;
+          const steam = `<style>.s path{animation:st 3.2s ease-in-out infinite}.s path:nth-child(2){animation-delay:.8s}.s path:nth-child(3){animation-delay:1.6s}@keyframes st{0%,100%{opacity:.15;transform:translateY(5px)}50%{opacity:.75;transform:translateY(-3px)}}</style><g class='s' fill='none' stroke='#B89B80' stroke-width='3.5' stroke-linecap='round'><path d='M84 72c-8-10 8-16 0-28'/><path d='M100 68c-8-10 8-16 0-30'/><path d='M116 72c-8-10 8-16 0-28'/></g>`;
+          const cup = `<path d='M150 104c22-4 30 8 26 20s-18 18-30 14' fill='none' stroke='#D8C4AA' stroke-width='13' stroke-linecap='round'/><path d='M150 104c22-4 30 8 26 20s-18 18-30 14' fill='none' stroke='#FBF6EF' stroke-width='8' stroke-linecap='round'/><path d='M46 92h108c-2 44-22 66-54 66s-52-22-54-66z' fill='url(#cup)' stroke='#D8C4AA' stroke-width='2'/><path d='M50 113c16 5 84 5 100 0' stroke='#C8813A' stroke-width='4' fill='none' opacity='.85'/><ellipse cx='100' cy='92' rx='54' ry='13' fill='#FBF6EF' stroke='#D8C4AA' stroke-width='2'/><ellipse cx='100' cy='93' rx='47' ry='9.5' fill='${P.liq}'/>${top}`;
+          const saucer = `<ellipse cx='100' cy='167' rx='70' ry='12' fill='#3B2418' opacity='.1'/><ellipse cx='100' cy='160' rx='70' ry='14' fill='#FBF6EF' stroke='#D8C4AA' stroke-width='2'/><ellipse cx='100' cy='157' rx='42' ry='7' fill='#EADBC6'/>`;
+          const grp = steam + saucer + cup;
+          body =
+            bg +
+            `<linearGradient id='cup' x1='0' x2='1'><stop offset='0' stop-color='#FFFFFF'/><stop offset='1' stop-color='#EADCC9'/></linearGradient></defs>` +
+            (P.small ? `<g transform='translate(28 46) scale(.72)'>${grp}</g>` : grp);
+        } else {
+          const s = P.s,
+            frappe = P.k === 'frappe';
+          const defs =
+            bg +
+            `<linearGradient id='lq' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='${s[0]}'/><stop offset='.4' stop-color='${s[1]}'/><stop offset='.62' stop-color='${s[2]}'/><stop offset='1' stop-color='${s[3]}'/></linearGradient><clipPath id='gc'><path d='M66 62h68l-8 106q-.8 7-7.6 7h-36.8q-6.8 0-7.6-7z'/></clipPath></defs>`;
+          const ice = frappe
+            ? ''
+            : [
+                [70, 70, -12],
+                [96, 64, 14],
+                [112, 80, -6],
+                [78, 94, 20],
+                [104, 100, -18],
+              ]
+                .map(
+                  (c) =>
+                    `<rect x='${c[0]}' y='${c[1]}' width='22' height='22' rx='5' fill='#fff' fill-opacity='.32' stroke='#fff' stroke-opacity='.75' stroke-width='1.6' transform='rotate(${c[2]} ${c[0] + 11} ${c[1] + 11})'/>`,
+                )
+                .join('');
+          const drizzle = P.drizzle
+            ? `<path d='M68 80q8-7 16 0t16 0t16 0t16 0' stroke='#C8813A' stroke-width='4' fill='none' stroke-linecap='round'/>`
+            : '';
+          const liqTop = frappe ? 62 : 76;
+          const straw = frappe
+            ? `<path d='M114 4l-8 66' stroke='#3B2418' stroke-width='10' stroke-linecap='round'/>`
+            : `<path d='M118 22l-12 120' stroke='#C8813A' stroke-width='8' stroke-linecap='round'/><path d='M118 22l-12 120' stroke='#FBF6EF' stroke-width='8' stroke-dasharray='5 9'/>`;
+          const lid = frappe
+            ? `<path d='M58 62c0-30 18-44 42-44s42 14 42 44z' fill='#fff' fill-opacity='.3' stroke='#BCA58A' stroke-width='2.5'/><path d='M63 62c-3-12 8-19 16-14 2-12 17-16 25-8 8-8 25-3 24 9 8-1 14 6 11 13z' fill='#FFF8EE' stroke='#E9D8C2' stroke-width='1.5'/><path d='M72 54q8-8 14 0t14-2t14 2t14-2' stroke='#4A2A18' stroke-width='3' fill='none' stroke-linecap='round'/><rect x='54' y='58' width='92' height='9' rx='4.5' fill='#FBF6EF' stroke='#BCA58A' stroke-width='2'/>`
+            : '';
+          body =
+            defs +
+            `<ellipse cx='100' cy='182' rx='44' ry='7' fill='#3B2418' opacity='.12'/>${straw}<g clip-path='url(#gc)'><rect x='60' y='${liqTop}' width='80' height='110' fill='url(#lq)'/>${frappe ? `<path d='M60 100q20 8 40 0t40 0' stroke='#5A3622' stroke-width='3' fill='none' opacity='.5'/>` : ''}${ice}${drizzle}</g><path d='M61 56h78l-9.4 112q-1 10-11 10h-37.2q-10 0-11-10z' fill='#fff' fill-opacity='.2' stroke='#BCA58A' stroke-width='2.5'/><path d='M72 68l6 96' stroke='#fff' stroke-width='4' opacity='.6' stroke-linecap='round'/>${frappe ? lid : `<ellipse cx='100' cy='56' rx='39' ry='6' fill='#fff' fill-opacity='.35' stroke='#BCA58A' stroke-width='2.5'/>`}`;
+        }
+        return `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'>${body}</svg>`;
+      }
+      const artURL = (style) =>
+        ARTC[style] || (ARTC[style] = 'data:image/svg+xml;utf8,' + encodeURIComponent(drinkSVG(style)));
+      const artOf = (m) => m.img || artURL(m.art);
+      const artImg = (m, cls) =>
+        `<img class="art ${cls || ''} ${m.img ? 'photo' : ''}" src="${artOf(m)}" alt="${esc(m.name)}">`;
+
+      // ====================================================================
+      // 4. CONNECTING TO THE DATABASE
+      // Where: runs once at start-up, then on every action
+      // Normally the page talks to server.js (data/brwd.db). If no server is
+      // found (e.g. the online preview), it runs the same BRWD. core with
+      // SQLite inside the browser, so everything still works.
+      // ====================================================================
+      let BACKEND = null;
+      async function serverBackend() {
+        const r = await fetch('api/hello', { cache: 'no-store' });
+        const j = await r.json();
+        if (!j.brwd) throw new Error('not BRWD.');
+        if (j.url) SITE_URL = j.url;
+        const post = (name, args) =>
+          fetch('api/act', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, args }),
+          }).then((x) => x.json());
+        return {
+          mode: 'server',
+          state: (rev) => fetch('api/state?rev=' + (rev || 0), { cache: 'no-store' }).then((x) => x.json()),
+          act: post,
+        };
+      }
+      async function previewBackend() {
+        await new Promise((ok, bad) => {
+          const s = document.createElement('script');
+          s.src = 'vendor/sql-asm.js';
+          s.onload = ok;
+          s.onerror = bad;
+          document.head.appendChild(s);
+        });
+        const SQL = await initSqlJs();
+        const KEY = 'brwd-preview-db',
+          TKEY = 'brwd-preview-token';
+        const read = () => {
+          try {
+            const b = localStorage.getItem(KEY);
+            return b ? Uint8Array.from(atob(b), (c) => c.charCodeAt(0)) : null;
+          } catch (e) {
+            return null;
+          }
+        };
+        let sq = new SQL.Database(read() || undefined);
+        const wrap = {
+          exec: (sql) => sq.exec(sql),
+          all: (sql, p) => {
+            const st = sq.prepare(sql);
+            st.bind(p || []);
+            const rows = [];
+            while (st.step()) rows.push(st.getAsObject());
+            st.free();
+            return rows;
+          },
+          get: (sql, p) => wrap.all(sql, p)[0],
+          run: (sql, p) => {
+            sq.run(sql, p || []);
+            return { id: sq.exec('SELECT last_insert_rowid() AS id')[0].values[0][0] };
+          },
+        };
+        const env = {
+          now: () => Date.now(),
+          hash: (pw, salt) => {
+            let h = salt + ':' + pw;
+            for (let i = 0; i < 300; i++) h = sha256(h);
+            return h;
+          },
+          randomToken: () =>
+            [...crypto.getRandomValues(new Uint8Array(24))]
+              .map((b) => b.toString(16).padStart(2, '0'))
+              .join(''),
+          randomCode: (n) => {
+            const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+            return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => abc[b % abc.length]).join('');
+          },
+        };
+        const core = BRWDCore.createCore(wrap, env);
+        core.ensure();
+        const persist = () => {
+          try {
+            let s = '';
+            const b = sq.export();
+            for (let i = 0; i < b.length; i += 0x8000)
+              s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+            localStorage.setItem(KEY, btoa(s));
+          } catch (e) {
+            // storage full or blocked: keep working in memory, and say so once
+            if (!persist.warned) {
+              persist.warned = true;
+              setTimeout(
+                () =>
+                  toast(
+                    'This browser’s storage is full, so new changes won’t survive a reload. Use the BRWD. server instead.',
+                  ),
+                0,
+              );
+            }
+          }
+        };
+        persist();
+        let token = '';
+        try {
+          token = localStorage.getItem(TKEY) || '';
+        } catch (e) {}
+        const setToken = (t) => {
+          token = t;
+          try {
+            t ? localStorage.setItem(TKEY, t) : localStorage.removeItem(TKEY);
+          } catch (e) {}
+        };
+        addEventListener('storage', (e) => {
+          if (e.key === KEY) {
+            const b = read();
+            if (b) {
+              sq = new SQL.Database(b);
+              wrap.exec('PRAGMA foreign_keys = ON');
+            }
+          }
+          if (e.key === TKEY) token = e.newValue || '';
+        });
+        return {
+          mode: 'preview',
+          state: async (rev) =>
+            rev && rev === core.rev() ? { unchanged: true } : { state: core.snapshot(token) },
+          act: async (name, args) => {
+            const r = core.act(token, name, args);
+            if (r.ok && r.data && r.data.token) {
+              setToken(r.data.token);
+              delete r.data.token;
+            }
+            if (r.ok && r.data && r.data.logout) setToken('');
+            if (r.ok) persist();
+            r.state = core.snapshot(token);
+            return r;
+          },
+        };
+      }
+      // tiny SHA-256 (only used to hash passwords in preview mode)
+      function sha256(s) {
+        const K = [],
+          H = [],
+          isPrime = (n) => {
+            for (let f = 2; f * f <= n; f++) if (n % f === 0) return false;
+            return true;
+          };
+        for (let n = 2, c = 0; c < 64; n++)
+          if (isPrime(n)) {
+            if (c < 8) H[c] = (Math.pow(n, 1 / 2) * 2 ** 32) | 0;
+            K[c++] = (Math.pow(n, 1 / 3) * 2 ** 32) | 0;
+          }
+        const bytes = [...new TextEncoder().encode(s)],
+          l = bytes.length * 8;
+        bytes.push(0x80);
+        while (bytes.length % 64 !== 56) bytes.push(0);
+        for (let i = 7; i >= 0; i--) bytes.push(i > 3 ? 0 : (l >>> (i * 8)) & 255);
+        const r = (x, n) => (x >>> n) | (x << (32 - n));
+        for (let i = 0; i < bytes.length; i += 64) {
+          const w = [];
+          for (let j = 0; j < 16; j++)
+            w[j] =
+              (bytes[i + j * 4] << 24) |
+              (bytes[i + j * 4 + 1] << 16) |
+              (bytes[i + j * 4 + 2] << 8) |
+              bytes[i + j * 4 + 3];
+          for (let j = 16; j < 64; j++) {
+            const a = w[j - 15],
+              b = w[j - 2];
+            w[j] =
+              (w[j - 16] + (r(a, 7) ^ r(a, 18) ^ (a >>> 3)) + w[j - 7] + (r(b, 17) ^ r(b, 19) ^ (b >>> 10))) |
+              0;
+          }
+          let [a, b, c, d, e, f, g, h] = H;
+          for (let j = 0; j < 64; j++) {
+            const t1 = (h + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + K[j] + w[j]) | 0,
+              t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+            h = g;
+            g = f;
+            f = e;
+            e = (d + t1) | 0;
+            d = c;
+            c = b;
+            b = a;
+            a = (t1 + t2) | 0;
+          }
+          [a, b, c, d, e, f, g, h].forEach((v, k) => (H[k] = (H[k] + v) | 0));
+        }
+        return H.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');
+      }
+
+      // ---- the page's copy of the data, and the one way to change it ----
+      let S = { me: null, menu: [], vouchers: [], settings: { pts: 5, redeem: 50, deliveryFee: 50 } };
+      let BUSY = false;
+      async function api(name, args, quiet) {
+        if (BUSY && !quiet) return { ok: false, error: 'busy' };
+        BUSY = true;
+        try {
+          const r = await BACKEND.act(name, args || {});
+          if (r.state) S = r.state;
+          if (!r.ok && !quiet && r.error) toast(r.error);
+          return r;
+        } catch (e) {
+          toast('Can’t reach the BRWD. server. Is it still running?');
+          return { ok: false, error: 'offline' };
+        } finally {
+          BUSY = false;
+        }
+      }
+      async function refresh(force) {
+        try {
+          const r = await BACKEND.state(force ? 0 : S.rev);
+          if (r.unchanged || !r.state) return false;
+          const old = S;
+          S = r.state;
+          announce(old, S);
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+      // tell people about changes made by someone else (new orders, status updates, requests)
+      function announce(old, now) {
+        if (!old.me || !now.me || old.me.id !== now.me.id) return;
+        const seen = new Map((old.orders || []).map((o) => [o.id, o]));
+        const r = now.me.role;
+        if (r === 'staff')
+          (now.orders || [])
+            .filter((o) => o.src === 'online' && !seen.has(o.id))
+            .forEach((o) =>
+              notify(
+                'New online order',
+                o.no + ' · ' + o.name + ' · ' + (o.fulfil === 'delivery' ? 'Delivery' : 'Pickup'),
+              ),
+            );
+        if (r === 'customer')
+          (now.orders || []).forEach((o) => {
+            const p = seen.get(o.id);
+            if (p && p.status !== o.status)
+              notify(
+                'Order ' + o.no,
+                STATUS_NOTE[o.status] || 'Now ' + statusLabel(o) + '.',
+                o.status === 'cancelled' ? 'bad' : '',
+              );
+          });
+        if (r === 'admin') {
+          const had = new Set((old.requests || []).map((q) => q.id));
+          (now.requests || [])
+            .filter((q) => !had.has(q.id))
+            .forEach((q) =>
+              notify(
+                'New request from ' + q.by,
+                q.kind === 'reversal' ? 'Reverse ' + q.refNo : 'Add item: ' + q.refNo,
+              ),
+            );
+        }
+        if (r === 'staff') {
+          const prev = new Map((old.requests || []).map((q) => [q.id, q.status]));
+          (now.requests || [])
+            .filter((q) => prev.get(q.id) === 'pending' && q.status !== 'pending')
+            .forEach((q) =>
+              notify(
+                'Admin ' + q.status + ' your request',
+                q.refNo + (q.note ? ' · ' + q.note : ''),
+                q.status === 'declined' ? 'bad' : '',
+              ),
+            );
+        }
+      }
+
+      // ====================================================================
+      // 5. ROLES, LABELS & STOCK FORMATTING
+      // Where: top menu, badges, stock tables
+      // The server decides what's allowed; this part only decides what to show.
+      // ====================================================================
+      const role = () => (S.me ? S.me.role : isGuest() ? 'guest' : null);
+      const isGuest = () => {
+        try {
+          return sessionStorage.getItem(GKEY) === '1';
+        } catch (e) {
+          return false;
+        }
+      };
+      const ROLE_LABEL = { guest: 'Guest', customer: 'Customer', staff: 'Staff', admin: 'Admin' };
+      const roleBadge = (r) => `<span class="role ${r}">${ROLE_LABEL[r] || r}</span>`;
+      const SHOP = ['menu', 'rewards', 'myorders'];
+      const STAFF_PAGES = ['counter', 'orders', 'stock', 'purchases', 'requests'];
+      const ADMIN_PAGES = ['overview', 'review', 'records', 'drinks', 'items', 'suppliers', 'accounts'];
+      const NAV = {
+        guest: [
+          ['menu', 'Menu'],
+          ['rewards', 'Rewards'],
+          ['myorders', 'My orders'],
+        ],
+        customer: [
+          ['menu', 'Menu'],
+          ['rewards', 'Rewards'],
+          ['myorders', 'My orders'],
+        ],
+        staff: [
+          ['counter', 'Counter'],
+          ['orders', 'Orders'],
+          ['stock', 'Stock'],
+          ['purchases', 'Purchases'],
+          ['requests', 'My requests'],
+        ],
+        admin: [
+          ['overview', 'Overview'],
+          ['review', 'Requests'],
+          ['records', 'Records'],
+          '|',
+          ['drinks', 'Menu'],
+          ['items', 'Items'],
+          ['suppliers', 'Suppliers'],
+          ['accounts', 'Accounts'],
+        ],
+      };
+      const home = () =>
+        ({ guest: 'menu', customer: 'menu', staff: 'counter', admin: 'overview' })[role()] || 'welcome';
+
+      // stock is kept in base units (kg, L, pcs) but shown in packs: "2 sacks + 2 kg"
+      const itemOf = (id) => byId(S.items, id);
+      const itemName = (id) => (itemOf(id) || { name: '(deleted item)' }).name;
+      const supName = (id) => (byId(S.suppliers, id) || { name: '—' }).name;
+      const menuOf = (id) => byId(S.menu, id);
+      function packs(i, amount) {
+        if (!i) return q3(amount);
+        const a = q3(Math.abs(amount)),
+          full = Math.floor(a / i.size + 1e-9),
+          loose = q3(a - full * i.size);
+        const p = (n) => n + ' ' + plural(i.pack, n);
+        if (full && loose > 0.0005) return p(full) + ' + ' + amt(loose, i.unit);
+        if (full) return p(full);
+        if (loose > 0.0005) return amt(loose, i.unit);
+        return '0 ' + plural(i.pack, 0);
+      }
+      const packLabel = (i) => i.pack + ' (' + q3(i.size) + ' ' + i.unit + ')';
+      const stat = (i) => (i.qty <= 0 ? 'out' : i.qty <= i.min * i.size + 1e-9 ? 'low' : 'ok');
+      const STAT_LABEL = { ok: 'In stock', low: 'Low', out: 'Out' };
+
+      // orders: what each status is called, and what the next step is
+      const FLOW = {
+        pickup: { placed: 'preparing', preparing: 'ready', ready: 'completed' },
+        delivery: { placed: 'preparing', preparing: 'out', out: 'completed' },
+        counter: { preparing: 'ready', ready: 'completed' },
+      };
+      const flowOf = (o) => FLOW[o.src === 'counter' ? 'counter' : o.fulfil] || FLOW.pickup;
+      const ACTIVE = ['placed', 'preparing', 'ready', 'out'];
+      const isActive = (o) => !o.reversed && ACTIVE.includes(o.status);
+      const statusLabel = (o) =>
+        ({
+          placed: 'Placed',
+          preparing: 'Preparing',
+          ready: 'Ready for pickup',
+          out: 'Out for delivery',
+          completed: o.fulfil === 'delivery' ? 'Delivered' : 'Completed',
+          cancelled: 'Cancelled',
+        })[o.status] || cap(o.status);
+      const NEXT_LABEL = {
+        preparing: 'Start making',
+        ready: 'Mark ready',
+        out: 'Send out for delivery',
+        completed: 'Complete',
+      };
+      const nextLabel = (o) => {
+        const n = flowOf(o)[o.status];
+        return n === 'completed'
+          ? o.fulfil === 'delivery'
+            ? 'Delivered · complete'
+            : 'Picked up · complete'
+          : NEXT_LABEL[n];
+      };
+      const STATUS_NOTE = {
+        preparing: 'We’re making it now.',
+        ready: 'Your order is ready for pickup!',
+        out: 'Your order is on its way!',
+        completed: 'Enjoy! Points added to your account.',
+        cancelled: 'This order was cancelled.',
+      };
+      const statusPill = (o) =>
+        o.reversed
+          ? '<span class="pill reversed">Reversed</span>'
+          : `<span class="pill ${o.status === 'out' ? 'transit' : o.status}">${statusLabel(o)}</span>`;
+      const fulfilTag = (o) =>
+        o.src === 'counter' ? 'Walk-in' : o.fulfil === 'delivery' ? 'Delivery' : 'Pickup';
+
+      // ====================================================================
+      // 6. PAGE ROUTER & TOP BAR
+      // Where: runs on every page change
+      // Sends each role to pages it may see, draws the top bar and the page.
+      // ====================================================================
+      function go(h) {
+        if (hash() === h) render();
+        else location.hash = h;
+      }
+      let LAST_PAGE = '';
+      function route() {
+        const p = hash(),
+          r = role(),
+          all = [...SHOP, ...STAFF_PAGES, ...ADMIN_PAGES];
+        // pressing Back onto the login screen: ask before leaving
+        if (r && p === 'welcome') {
+          history.replaceState(null, '', '#' + (LAST_PAGE || home()));
+          route();
+          confirmDlg({
+            title: r === 'guest' ? 'Leave guest mode?' : 'Go back to the log in screen?',
+            body: r === 'guest' ? 'You’ll go back to the log in screen.' : 'This signs you out of BRWD.',
+            no: 'Stay here',
+            yes: r === 'guest' ? 'Leave' : 'Sign out',
+            cls: 'danger',
+            ok: async () => {
+              if (r === 'guest') exitGuest(true);
+              else if (r === 'customer')
+                setTimeout(signOutDlg, 0); // still asks about an unfinished order
+              else setTimeout(() => signOut(), 0);
+              return '';
+            },
+          });
+          return;
+        }
+        if (!r) {
+          if (p !== 'welcome') return go('welcome');
+        } else if (p === 'welcome' || !all.includes(p)) return go(home());
+        else if ((r === 'guest' || r === 'customer') && !SHOP.includes(p)) return go(home());
+        else if (r === 'staff' && !STAFF_PAGES.includes(p)) return go(home());
+        else if (r === 'admin' && !ADMIN_PAGES.includes(p)) return go(home());
+        const d = $('#dlg');
+        if (d.open) d.close();
+        LAST_PAGE = p;
+        render();
+      }
+      function head(p) {
+        const r = role();
+        ensureCart();
+        $('#logo').href = '#' + home();
+        const pending = r === 'admin' ? (S.requests || []).filter((q) => q.status === 'pending').length : 0;
+        $('#nav').innerHTML = r
+          ? NAV[r]
+              .map((x) =>
+                x === '|'
+                  ? '<span class="grp">Catalog</span>'
+                  : `<a href="#${x[0]}" class="${x[0] === p ? 'on' : ''}">${x[1]}${x[0] === 'review' && pending ? ` <b class="count">${pending}</b>` : ''}</a>`,
+              )
+              .join('')
+          : '';
+        let a = '';
+        if (r === 'guest')
+          a = `${roleBadge('guest')}<button class="sm ghost" data-a="exitguest" title="Back to the login screen">${I.exit} Exit guest</button><button class="sm pri" data-a="signin">Log in</button><button class="iconbtn cartbtn" data-a="cart" aria-label="Cart (log in to use)">${I.cart}</button>`;
+        else if (r) {
+          a = `<div class="who"><b>${esc(S.me.name)}</b><span>@${esc(S.me.user)}</span></div>${roleBadge(r)}`;
+          if (r === 'customer') {
+            const n = cartCount();
+            a += `<button class="iconbtn" data-a="myqr" aria-label="My member QR code" title="My member QR">${I.qr}</button><button class="iconbtn cartbtn" data-a="cart" aria-label="Cart, ${n} items" title="Cart">${I.cart}${n ? `<b class="bubble">${n}</b>` : ''}</button>`;
+          }
+          a += `<button class="sm" data-a="signout">Sign out</button>`;
+        }
+        $('#acct').innerHTML = a;
+        document.title =
+          p === 'welcome'
+            ? 'BRWD. · Log in'
+            : 'BRWD. · ' + (((NAV[r] || []).find((x) => x[0] === p) || [])[1] || cap(p));
+      }
+      const PAGES = {};
+      let LAST = '';
+      function render() {
+        const p = hash() || 'welcome';
+        head(p);
+        const ae = document.activeElement,
+          fi = ae && ae.dataset && ae.dataset.f,
+          pos = fi ? ae.selectionStart : 0;
+        $('#app').innerHTML = (PAGES[p] || PAGES.welcome)();
+        if (p !== LAST) {
+          window.scrollTo(0, 0);
+          LAST = p;
+        }
+        if (fi) {
+          const e = $(`[data-f="${fi}"]`);
+          if (e) {
+            e.focus();
+            try {
+              e.setSelectionRange(pos, pos);
+            } catch (x) {}
+          }
+        }
+      }
+
+      // ====================================================================
+      // 7. POP-UP DIALOGS
+      // Where: everywhere
+      // The shared pop-up, the "are you sure?" box with a plain explanation,
+      // and a reusable form.
+      // ====================================================================
+      function show(html, wide) {
+        const d = $('#dlg');
+        d.className = wide ? 'wide' : '';
+        d.innerHTML = html;
+        if (!d.open) d.showModal();
+      }
+      function closeDlg() {
+        const d = $('#dlg');
+        if (d.open) d.close();
+      }
+      let ON_CLOSE = null;
+      $('#dlg').addEventListener('close', () => {
+        $('#dlg').oninput = null;
+        const f = ON_CLOSE;
+        ON_CLOSE = null;
+        if (f) f();
+        if (PENDING) {
+          PENDING = false;
+          render();
+        } else head(hash());
+      });
+      function confirmDlg(o) {
+        show(
+          `<h2>${esc(o.title)}</h2>${o.body ? `<div class="explain">${o.body}</div>` : ''}${o.input ? `<label style="margin-top:14px">${esc(o.input.label)}${o.input.choices ? `<select id="cchoice">${o.input.req ? '<option value="">Choose a note…</option>' : '<option value="">No note</option>'}${o.input.choices.map((c) => `<option>${esc(c)}</option>`).join('')}<option value="__own">Write my own…</option></select>` : ''}<input id="cinput" maxlength="120" placeholder="${esc(o.input.ph || '')}" ${o.input.choices ? 'hidden style="margin-top:8px"' : ''}></label>` : ''}<div class="err" id="cerr"></div><div class="acts"><button type="button" data-a="close">${esc(o.no || 'Go back')}</button><button type="button" class="${o.cls || 'pri'}" id="cyes">${esc(o.yes)}</button></div>`,
+        );
+        const pick = $('#cchoice');
+        if (pick)
+          pick.onchange = () => {
+            $('#cinput').hidden = pick.value !== '__own';
+            if (!$('#cinput').hidden) $('#cinput').focus();
+          };
+        $('#cyes').onclick = async () => {
+          const v = !o.input ? '' : pick && pick.value !== '__own' ? pick.value : $('#cinput').value.trim();
+          if (o.input && o.input.req && !v) {
+            $('#cerr').textContent = pick ? 'Please choose or write a note.' : 'Please add a short reason.';
+            (pick && pick.value !== '__own' ? pick : $('#cinput')).focus();
+            return;
+          }
+          const err = await o.ok(v);
+          if (err) {
+            $('#cerr').textContent = err;
+            return;
+          }
+          closeDlg();
+          render();
+        };
+      }
+      // fields: [{ k, l, t: 'text'|'number'|'select'|'textarea'|'password', o: [[value,label]], w: full width, req }]
+      function form(title, fields, vals, onSave, intro) {
+        show(
+          `<h2>${esc(title)}</h2>${intro ? `<p class="sub">${intro}</p>` : ''}<form class="f" id="gform">${fields.map((f) => `<label class="${f.w ? 'w' : ''}">${esc(f.l)}${f.t === 'select' ? `<select name="${f.k}">${f.o.map((o) => `<option value="${esc(o[0])}" ${String(o[0]) === String(vals[f.k]) ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select>` : f.t === 'textarea' ? `<textarea name="${f.k}" rows="2">${esc(vals[f.k])}</textarea>` : `<input name="${f.k}" type="${f.t || 'text'}" ${f.t === 'number' ? 'step="any" min="0"' : ''} ${f.list ? `list="${f.list}"` : ''} value="${esc(vals[f.k] == null ? '' : vals[f.k])}" ${f.req === false ? '' : 'required'} placeholder="${esc(f.ph || '')}">`}${f.hint ? `<span class="hint">${f.hint}</span>` : ''}</label>`).join('')}<datalist id="packlist">${['sack', 'carton', 'box', 'bottle', 'bag', 'can', 'container', 'pack', 'tray', 'gallon'].map((x) => `<option value="${x}">`).join('')}</datalist><div class="err w" id="ferr"></div><div class="acts w"><button type="button" data-a="close">Cancel</button><button class="pri">Save</button></div></form>`,
+        );
+        $('#gform').onsubmit = async (e) => {
+          e.preventDefault();
+          const o = Object.fromEntries(new FormData(e.target));
+          const err = await onSave(o);
+          if (err) {
+            $('#ferr').textContent = err;
+            return;
+          }
+          closeDlg();
+          render();
+        };
+      }
+      // run an action from inside a dialog: returns an error message, or '' when it worked
+      async function run(name, args, okMsg) {
+        const r = await api(name, args, true);
+        if (!r.ok) return r.error || 'Something went wrong.';
+        if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r.data) : okMsg);
+        return '';
+      }
+
+      // ====================================================================
+      // 8. LOG IN, CREATE ACCOUNT, GUEST
+      // Where: the login screen, and the "log in to continue" pop-up
+      // ====================================================================
+      let AUTH = { mode: 'in', why: '', err: '', user: '', name: '' },
+        AFTER_LOGIN = null;
+      const WHY = {
+        add: 'add drinks to your order',
+        cart: 'open your cart',
+        rewards: 'collect and use points',
+        orders: 'see your orders',
+        redeem: 'redeem a free drink',
+      };
+      function authHtml(inline) {
+        const A = AUTH,
+          up = A.mode === 'up';
+        const lead = A.why
+          ? `Log in to ${WHY[A.why]}. New here? Create a free account in a few seconds.`
+          : up
+            ? 'Create a customer account with your name, a username and a password.'
+            : 'Log in with your username and password.';
+        return `<div class="seg" role="group" aria-label="Log in or create account"><button type="button" data-a="amode" data-id="in" class="${up ? '' : 'on'}" aria-pressed="${!up}">Log in</button><button type="button" data-a="amode" data-id="up" class="${up ? 'on' : ''}" aria-pressed="${up}">Create account</button></div>
+  <p class="sub">${lead}</p>
+  <form id="authf" autocomplete="on">${up ? `<label>Your name<input name="name" maxlength="40" autocomplete="name" required value="${esc(A.name)}"></label>` : ''}
+  <label>Username<input name="user" autocomplete="username" required value="${esc(A.user)}" autocapitalize="off"></label>
+  <label>Password<input name="pass" type="password" autocomplete="${up ? 'new-password' : 'current-password'}" required></label>
+  <div class="err" role="alert">${esc(A.err)}</div>
+  <div class="acts">${inline ? '' : '<button type="button" data-a="close">Not now</button>'}<button class="pri ${inline ? 'wide' : ''}">${up ? 'Create account' : 'Log in'}</button></div></form>`;
+      }
+      function authDraw() {
+        const box = $('#authbox');
+        if (box && !$('#dlg').open) {
+          box.innerHTML = authHtml(true);
+          return;
+        }
+        show(
+          `<h2>${AUTH.why ? 'Log in to continue' : AUTH.mode === 'up' ? 'Create your account' : 'Welcome back'}</h2>${authHtml(false)}`,
+        );
+        const i = $('#dlg input');
+        if (i) i.focus();
+      }
+      function askLogin(why, then, mode) {
+        AUTH = { mode: mode || 'in', why: why || '', err: '', user: '', name: '' };
+        AFTER_LOGIN = then || null;
+        authDraw();
+      }
+      document.addEventListener('submit', async (e) => {
+        if (e.target.id !== 'authf') return;
+        e.preventDefault();
+        const f = e.target,
+          A = AUTH;
+        A.user = f.user.value.trim();
+        if (f.name) A.name = f.name.value.trim();
+        const r =
+          A.mode === 'up'
+            ? await api('signup', { name: A.name, username: A.user, password: f.pass.value }, true)
+            : await api('login', { username: A.user, password: f.pass.value }, true);
+        if (!r.ok) {
+          A.err = r.error;
+          authDraw();
+          return;
+        }
+        try {
+          sessionStorage.removeItem(GKEY);
+        } catch (x) {}
+        AUTH = { mode: 'in', why: '', err: '', user: '', name: '' };
+        closeDlg();
+        toast(
+          A.mode === 'up'
+            ? 'Welcome to BRWD., ' + S.me.name + '! Your account is ready.'
+            : 'Welcome back, ' + S.me.name + '!',
+        );
+        const then = AFTER_LOGIN;
+        AFTER_LOGIN = null;
+        if (role() === 'customer') {
+          if (hash() === 'welcome' || !SHOP.includes(hash())) go('menu');
+          else render();
+          if (then) then();
+        } else go(home());
+      });
+      function exitGuest(fromBack) {
+        try {
+          sessionStorage.removeItem(GKEY);
+        } catch (x) {}
+        AUTH = { mode: 'in', why: '', err: '', user: '', name: '' };
+        if (!fromBack) toast('Left guest mode');
+        go('welcome');
+      }
+
+      // ====================================================================
+      // 9. CUSTOMER: CART, CUSTOMIZING, CHECKOUT, QR CODES, SIGNING OUT
+      // Where: the cart pop-up, the "customize your drink" pop-up, QR pop-ups
+      // The cart lives in this browser tab only (not in the database). When a
+      // customer leaves, they either continue ordering or cancel the order.
+      // ====================================================================
+      let CART = { lines: [], voucher: '', reward: '' },
+        CART_OWNER = null,
+        QUOTE = null;
+      const cartKey = () => 'brwd-cart-' + (S.me ? S.me.id : 'x');
+      function loadCart() {
+        CART_OWNER = S.me ? S.me.id : null;
+        try {
+          CART = JSON.parse(sessionStorage.getItem(cartKey())) || { lines: [], voucher: '', reward: '' };
+        } catch (e) {
+          CART = { lines: [], voucher: '', reward: '' };
+        }
+        if (!Array.isArray(CART.lines)) CART.lines = [];
+        try {
+          const f = JSON.parse(sessionStorage.getItem(fulKey())) || {};
+          FUL.mode = f.mode === 'delivery' ? 'delivery' : 'pickup';
+          FUL.chosen = !!f.chosen;
+        } catch (e) {
+          FUL.chosen = false;
+        }
+        requote();
+      }
+      const fulKey = () => 'brwd-ful-' + (S.me ? S.me.id : 'x');
+      function setMode(mode) {
+        FUL.mode = mode === 'delivery' ? 'delivery' : 'pickup';
+        FUL.chosen = true;
+        try {
+          sessionStorage.setItem(fulKey(), JSON.stringify({ mode: FUL.mode, chosen: true }));
+        } catch (e) {}
+      }
+      // "How would you like it?" — two big choices, on the menu and before the first drink
+      const modeChoices = (next) =>
+        `<div class="modes"><button type="button" class="mode ${FUL.chosen && FUL.mode === 'pickup' ? 'on' : ''}" data-a="setmode" data-id="pickup" ${next ? `data-next="${next}"` : ''}>${I.bag}<b>Pick up at the counter</b><span>Order ahead, then pay when you collect it.</span></button><button type="button" class="mode ${FUL.chosen && FUL.mode === 'delivery' ? 'on' : ''}" data-a="setmode" data-id="delivery" ${next ? `data-next="${next}"` : ''}>${I.bike}<b>Delivery</b><span>Flat ${peso(S.settings.deliveryFee)}. Pay the rider in cash.</span></button></div>`;
+      function modeDlg(next) {
+        show(
+          `<h2>How would you like your order?</h2><p class="sub" style="margin-top:-4px">You can change this later in your cart.</p>${modeChoices(next)}<div class="acts"><button type="button" data-a="close">Cancel</button></div>`,
+        );
+      }
+      function saveCart() {
+        try {
+          sessionStorage.setItem(cartKey(), JSON.stringify(CART));
+        } catch (e) {}
+      }
+      function clearCart() {
+        CART = { lines: [], voucher: '', reward: '' };
+        QUOTE = null;
+        try {
+          sessionStorage.removeItem(cartKey());
+        } catch (e) {}
+      }
+      function ensureCart() {
+        if (role() === 'customer' && CART_OWNER !== S.me.id) loadCart();
+      }
+      const cartCount = () => (role() === 'customer' ? CART.lines.reduce((a, l) => a + l.qty, 0) : 0);
+      const drinkCount = (lines, id) =>
+        lines.filter((l) => String(l.drink) === String(id)).reduce((a, l) => a + l.qty, 0);
+      const addonOf = (id) => byId(S.addons, id);
+      const lineUnit = (l) => {
+        const m = menuOf(l.drink);
+        return (m ? m.price : 0) + l.addons.reduce((s, id) => s + ((addonOf(id) || {}).price || 0), 0);
+      };
+      const addonText = (names) =>
+        names.length ? `<div class="opts">${names.map(esc).join(' · ')}</div>` : '';
+      const lineAddonNames = (l) => l.addons.map((id) => (addonOf(id) || {}).name).filter(Boolean);
+      // put a line into a cart; the same drink with the same options just adds to the quantity
+      function mergeLine(lines, drink, addons, qty) {
+        const key =
+          String(drink) +
+          ':' +
+          [...addons]
+            .map(Number)
+            .sort((a, b) => a - b)
+            .join(',');
+        const same = lines.find((l) => l.key === key);
+        if (same) same.qty += qty;
+        else lines.push({ key, drink: Number(drink), qty, addons: [...addons].map(Number) });
+      }
+      async function requote() {
+        if (role() !== 'customer') return;
+        if (!CART.lines.length && !CART.voucher && !CART.reward) {
+          QUOTE = { sub: 0, disc: [], total: 0, msg: '' };
+          return;
+        }
+        const r = await api('quote', { lines: CART.lines, voucher: CART.voucher, reward: CART.reward }, true);
+        if (r.ok) {
+          QUOTE = r.data;
+          CART.voucher = r.data.voucher;
+          CART.reward = r.data.reward;
+          saveCart();
+        }
+      }
+      async function cartChanged() {
+        saveCart();
+        render();
+        await requote();
+        render();
+        if ($('#dlg').open && $('#dlg').dataset.view === 'cart') cartDlg();
+      }
+
+      // ---- "customize your drink" (customers, and staff at the counter) ----
+      let CZ = null;
+      function customizeDlg(drinkId, mode) {
+        const m = menuOf(drinkId);
+        if (!m) return;
+        const opts = (m.options || []).map(addonOf).filter(Boolean),
+          swaps = opts.filter((a) => a.kind === 'swap'),
+          extras = opts.filter((a) => a.kind === 'extra');
+        CZ = { drink: m.id, mode, qty: 1 };
+        const swapTitle = swaps.every((a) => /milk/i.test(a.name)) ? 'Milk' : 'Swap an ingredient';
+        show(`<div class="cz-top">${artImg(m)}<div><span class="cat">${esc(m.cat)}</span><h2 style="margin:2px 0 4px">${esc(m.name)}</h2><p class="sub" style="margin:0">${esc(m.desc || '')}</p><span class="price">${peso(m.price)}</span></div></div>
+        ${swaps.length ? `<div class="czgroup"><div class="lbl">${swapTitle}</div><label class="opt"><input type="radio" name="swap" value="" checked><span>Regular (as listed)</span><em>+${peso(0)}</em></label>${swaps.map((a) => `<label class="opt"><input type="radio" name="swap" value="${a.id}"><span>${esc(a.name)}</span><em>+${peso(a.price)}</em></label>`).join('')}</div>` : ''}
+        ${extras.length ? `<div class="czgroup"><div class="lbl">Add-ons</div>${extras.map((a) => `<label class="opt"><input type="checkbox" name="extra" value="${a.id}"><span>${esc(a.name)}</span><em>+${peso(a.price)}</em></label>`).join('')}</div>` : ''}
+        <div class="row" style="margin-top:18px"><div class="qty"><button type="button" data-a="czdec" aria-label="One less">−</button><b id="czq">1</b><button type="button" data-a="czinc" aria-label="One more">+</button></div><span class="btns"><button type="button" data-a="close">Cancel</button><button class="pri" data-a="czadd">Add to order · <span id="czt"></span></button></span></div>`);
+        $('#dlg').oninput = czTotal;
+        czTotal();
+      }
+      const czPicked = () =>
+        [...$$('#dlg input[name=swap]:checked'), ...$$('#dlg input[name=extra]:checked')]
+          .map((i) => i.value)
+          .filter(Boolean)
+          .map(Number);
+      function czTotal() {
+        if (!CZ) return;
+        const unit = lineUnit({ drink: CZ.drink, addons: czPicked() });
+        $('#czq').textContent = CZ.qty;
+        $('#czt').textContent = peso(unit * CZ.qty);
+      }
+      async function czAdd() {
+        const picked = czPicked(),
+          m = menuOf(CZ.drink);
+        if (CZ.mode === 'counter') {
+          const trial = CLINES.map((l) => ({ ...l, addons: [...l.addons] }));
+          mergeLine(trial, CZ.drink, picked, CZ.qty);
+          if (!staffFits(trial)) {
+            toast('Not enough stock for that');
+            return;
+          }
+          CLINES = trial;
+          closeDlg();
+          render();
+          return;
+        }
+        if (drinkCount(CART.lines, CZ.drink) + CZ.qty > m.max) {
+          toast('Sorry, that’s all we can make right now.');
+          return;
+        }
+        mergeLine(CART.lines, CZ.drink, picked, CZ.qty);
+        closeDlg();
+        toast(m.name + ' added to your order');
+        await cartChanged();
+      }
+
+      // ---- the cart pop-up ----
+      const FUL = { mode: 'pickup', address: '', phone: '', note: '', touched: false, chosen: false };
+      function cartDlg() {
+        if (!FUL.touched) {
+          FUL.address = S.me.address || '';
+          FUL.phone = S.me.phone || '';
+        }
+        const Q = QUOTE || { sub: 0, disc: [], total: 0, msg: '' };
+        const fee = FUL.mode === 'delivery' ? S.settings.deliveryFee : 0;
+        const myRw = (S.rewards || []).filter((x) => !x.used),
+          used = S.me.usedVouchers || [];
+        show(`<h2>Your order</h2>${
+          CART.lines.length
+            ? CART.lines
+                .map((l, i) => {
+                  const m = menuOf(l.drink);
+                  if (!m) return '';
+                  return `<div class="cl">${artImg(m)}<div><b>${esc(m.name)}</b>${addonText(lineAddonNames(l))}<div class="sub">${peso(lineUnit(l))} each</div></div><div class="qty"><button data-a="ldec" data-id="${i}" aria-label="One less">−</button><b>${l.qty}</b><button data-a="linc" data-id="${i}" aria-label="One more">+</button></div></div>`;
+                })
+                .join('')
+            : '<div class="empty">Your cart is empty. Pick a drink from the menu.</div>'
+        }
+        <div class="seg fseg" role="group" aria-label="Pickup or delivery" style="margin-top:18px"><button type="button" data-a="ful" data-id="pickup" class="${FUL.mode === 'pickup' ? 'on' : ''}">${I.bag} Pick up</button><button type="button" data-a="ful" data-id="delivery" class="${FUL.mode === 'delivery' ? 'on' : ''}">${I.bike} Delivery · ${peso(S.settings.deliveryFee)}</button></div>
+        ${FUL.mode === 'delivery' ? `<div class="f"><label class="w">Delivery address<textarea id="f-address" rows="2" placeholder="House no., street, barangay, city">${esc(FUL.address)}</textarea></label><label>Contact number<input id="f-phone" value="${esc(FUL.phone)}" placeholder="09xx xxx xxxx" inputmode="tel"></label><label>Note for the rider (optional)<input id="f-note" value="${esc(FUL.note)}" placeholder="e.g. Gate code, landmark" maxlength="120"></label></div>` : `<p class="sub" style="margin:-6px 0 6px">Pick it up at the counter and pay there. We’ll tell you when it’s ready.</p>`}
+        ${myRw.length ? `<div style="margin-top:6px"><div class="sub" style="margin-bottom:6px">Your rewards</div><div class="chips">${myRw.map((r) => `<button class="chip ${CART.reward === r.code ? 'on' : ''}" data-a="reward" data-id="${esc(r.code)}">${CART.reward === r.code ? '✓ ' : ''}Free drink · ${esc(r.code)}</button>`).join('')}</div></div>` : ''}
+        <div class="vrow"><input id="vc" placeholder="Voucher code" value="${esc(CART.voucher)}" autocomplete="off" aria-label="Voucher code"><button data-a="vapply">Apply</button></div><div class="err">${esc(Q.msg || '')}</div>
+        <div class="chips" style="margin-bottom:12px">${S.vouchers
+          .filter((v) => !used.includes(v.code))
+          .map(
+            (v) =>
+              `<button class="chip ${CART.voucher === v.code ? 'on' : ''}" data-a="vpick" data-id="${esc(v.code)}" title="${esc(v.desc)}">${esc(v.code)}</button>`,
+          )
+          .join('')}</div>
+        <div class="sum"><span>Subtotal</span><span>${peso(Q.sub)}</span></div>${(Q.disc || []).map((l) => `<div class="sum"><span>${esc(l[0])}</span><span>− ${peso(l[1])}</span></div>`).join('')}${fee ? `<div class="sum"><span>Delivery fee</span><span>${peso(fee)}</span></div>` : ''}<div class="sum t"><span>Total</span><span>${peso(Q.total + fee)}</span></div>
+        <p class="sub" style="margin-top:10px">${FUL.mode === 'delivery' ? 'Pay the rider in cash when it arrives.' : 'Pay at the counter when you pick up.'} You’ll earn <b>+${S.settings.pts} points</b> once the order is completed.</p>
+        <div class="err" id="cart-err"></div>
+        <div class="acts"><button data-a="close">Keep browsing</button><button class="pri" data-a="checkout" ${CART.lines.length ? '' : 'disabled'}>Place order · ${peso(Q.total + fee)}</button></div>`);
+        $('#dlg').dataset.view = 'cart';
+        ON_CLOSE = () => {
+          delete $('#dlg').dataset.view;
+        };
+        $('#dlg').oninput = (e) => {
+          const k = { 'f-address': 'address', 'f-phone': 'phone', 'f-note': 'note' }[e.target.id];
+          if (k) {
+            FUL[k] = e.target.value;
+            FUL.touched = true;
+          }
+        };
+      }
+      async function checkout() {
+        const r = await api(
+          'placeOrder',
+          {
+            lines: CART.lines,
+            voucher: CART.voucher,
+            reward: CART.reward,
+            fulfil: FUL.mode,
+            address: FUL.address,
+            phone: FUL.phone,
+            note: FUL.note,
+          },
+          true,
+        );
+        if (!r.ok) {
+          await requote();
+          cartDlg();
+          $('#cart-err').textContent = r.error;
+          return;
+        }
+        FUL.note = '';
+        clearCart();
+        QUOTE = { sub: 0, disc: [], total: 0, msg: '' };
+        const o = (S.orders || []).find((x) => x.no === r.data.no);
+        render();
+        show(`<h2>Order placed!</h2><div class="big" style="margin:6px 0 10px">${esc(r.data.no)}</div><p>Thanks, ${esc(S.me.name)}! ${o && o.fulfil === 'delivery' ? 'We’ll start on it right away and send it to <b>' + esc(o.address) + '</b>.' : 'Show this number (or your member QR) at the counter to pick up and pay.'}</p>
+        ${o ? o.items.map((i) => `<div class="sum"><span>${esc(i.name)} ×${i.qty}${i.addons.length ? ' · ' + i.addons.map((a) => esc(a.name)).join(', ') : ''}</span><span>${peso((i.price + i.addons.reduce((s, a) => s + a.price, 0)) * i.qty)}</span></div>`).join('') + (o.discount ? `<div class="sum"><span>Discounts</span><span>− ${peso(o.discount)}</span></div>` : '') + (o.fee ? `<div class="sum"><span>Delivery fee</span><span>${peso(o.fee)}</span></div>` : '') : ''}<div class="sum t"><span>Total</span><span>${peso(r.data.total)}</span></div>
+        <p class="sub" style="margin-top:12px">Follow it under <b>My orders</b>. You can still cancel it there until the café starts making it.</p><div class="acts"><button data-a="close">Back to menu</button><button class="pri" data-a="gomyorders">See my orders</button></div>`);
+      }
+
+      // ---- QR codes: the member card, and "scan to open BRWD." ----
+      function qrSvg(text) {
+        try {
+          const q = qrcode(0, 'M');
+          q.addData(text);
+          q.make();
+          return q.createSvgTag({ cellSize: 6, margin: 0, scalable: true });
+        } catch (e) {
+          return '<div class="empty">QR unavailable</div>';
+        }
+      }
+      let SITE_URL = location.href.split('#')[0];
+      function myQrDlg() {
+        const m = S.me;
+        show(`<h2>Your member card</h2><div class="mcard"><div class="mtop"><span class="mlogo">BRWD<i>.</i></span><span>Member</span></div><div class="mqr">${qrSvg('BRWD:MEMBER:' + m.member)}</div><div class="mcode">${esc(m.member)}</div><div class="mrow"><div><small>Name</small><b>${esc(m.name)}</b></div><div><small>Points</small><b>${m.points}</b></div></div></div>
+        <p class="sub" style="margin-top:14px">Show this at the counter. Staff scan it (or type the code) to add points to walk-in orders and find your online orders.</p><div class="acts"><button class="pri" data-a="close">Done</button></div>`);
+      }
+      const siteQrCard = (title, text) =>
+        `<div class="siteqr"><div class="sq">${qrSvg(SITE_URL)}</div><div><b>${title}</b><p class="sub" style="margin:4px 0 6px">${text}</p></div></div>`;
+
+      // ---- signing out: if an order is unfinished, continue ordering or cancel it ----
+      // signing out only asks about drinks still in the cart. Orders already placed are kept:
+      // they stay in the database for staff, and the customer can follow them after logging back in.
+      function signOutDlg() {
+        const n = cartCount(),
+          placed = role() === 'customer' ? (S.orders || []).filter(isActive) : [];
+        if (!n) return signOut();
+        show(`<h2>Before you go</h2><div class="explain"><p style="margin:0"><b>${n} ${plural('drink', n)} in your cart</b> ${n === 1 ? 'hasn’t' : 'haven’t'} been ordered yet.</p>${placed.length ? `<p class="sub" style="margin:8px 0 0">${placed.map((o) => esc(o.no)).join(', ')} ${placed.length > 1 ? 'are' : 'is'} already placed and will still be made.</p>` : ''}<p class="sub" style="margin:8px 0 0">Do you want to remove your cart, or continue ordering?</p></div>
+        <div class="acts"><button class="danger" data-a="signout-cancel">Remove cart & sign out</button><button class="pri" data-a="close">Continue ordering</button></div>`);
+      }
+      async function signOut() {
+        clearCart();
+        await api('logout', {}, true);
+        try {
+          sessionStorage.removeItem(GKEY);
+        } catch (x) {}
+        FUL.touched = false;
+        FUL.chosen = false;
+        MEMBER = null;
+        CLINES = [];
+        CART_OWNER = null;
+        closeDlg();
+        toast('Signed out. See you soon!');
+        go('welcome');
+      }
+      // closing the tab with an unfinished order: the browser shows its own "Leave site?" box
+      addEventListener('beforeunload', (e) => {
+        if (role() !== 'customer') return;
+        if (cartCount()) {
+          e.preventDefault();
+          e.returnValue = '';
+        }
+      });
+
+      // ====================================================================
+      // 10. CUSTOMER PAGES
+      // Where: #menu, #rewards, #myorders
+      // Guests see the same pages with locked previews.
+      // ====================================================================
+      let MCAT = 'All';
+      const itemsText = (items) =>
+        items
+          .map(
+            (i) =>
+              esc(i.name) +
+              ' ×' +
+              i.qty +
+              (i.addons && i.addons.length
+                ? ' <span class="sub">(' + i.addons.map((a) => esc(a.name)).join(', ') + ')</span>'
+                : ''),
+          )
+          .join(', ');
+      PAGES.menu = () => {
+        const g = role() === 'guest',
+          list = S.menu.filter((m) => m.active),
+          lines = g ? [] : CART.lines;
+        const cats = ['All', ...new Set(list.map((m) => m.cat))];
+        if (!cats.includes(MCAT)) MCAT = 'All';
+        const card = (m) => {
+          const out = m.max < 1,
+            n = drinkCount(lines, m.id);
+          const btn = out
+            ? '<button class="add sm" disabled>Sold out</button>'
+            : n
+              ? `<div class="stepper" role="group" aria-label="${esc(m.name)} quantity"><button data-a="dec" data-id="${m.id}" aria-label="One less">−</button><b aria-live="polite">${n}</b><button data-a="add" data-id="${m.id}" aria-label="Add another" ${n < m.max ? '' : 'disabled'}>+</button></div>`
+              : `<button class="add sm" data-a="add" data-id="${m.id}">${g ? I.lock + 'Add' : '+ Add'}</button>`;
+          return `<article class="card drink ${out ? 'sold' : ''} ${n ? 'inc' : ''}"><div class="media">${out ? '<span class="badge">Sold out</span>' : n ? `<span class="badge in">${n} in your order</span>` : ''}${artImg(m)}</div><span class="cat">${esc(m.cat)}</span><h3>${esc(m.name)}</h3><p class="desc">${esc(m.desc || '')}</p><div class="row"><span class="price">${peso(m.price)}</span>${btn}</div></article>`;
+        };
+        const feat = ['latte', 'macchiato', 'frappe'].map(
+          (a) => list.find((m) => m.art === a) || { art: a, name: '' },
+        );
+        const n = cartCount();
+        return `<section class="hero"><div><div class="eyebrow">BRWD. Coffee House</div><h1>${g ? 'Pull up a chair.' : 'Good to see you, ' + esc(S.me.name.split(' ')[0]) + '.'}</h1><p>${g ? 'You’re browsing as a guest. Look around as much as you like. When you’re ready to order, we’ll ask you to log in.' : 'Order ahead for pickup, or have it delivered. Make it yours with oat milk or an extra shot. Every completed order earns points toward a free drink.'}</p><div class="hero-acts">${g ? '<button class="add" data-a="signin">Log in</button><button data-a="signup">Create account</button>' : '<button class="add" data-a="scroll">See the menu</button><button data-a="myqr">' + I.qr + ' My member QR</button>'}</div></div><div class="cups">${feat.map((m) => `<img src="${artOf(m)}" alt="">`).join('')}</div></section>
+        <div class="info"><div class="card"><span class="ico">${I.star}</span><div><b>+${S.settings.pts} points per order</b>Points are per order, not per drink.</div></div><div class="card"><span class="ico">${I.gift}</span><div><b>${S.settings.redeem} points = 1 free drink</b>Redeem it on any drink on the menu.</div></div><div class="card"><span class="ico">${I.bike}</span><div><b>Pickup or delivery</b>Delivery is a flat ${peso(S.settings.deliveryFee)}.</div></div></div>
+        ${g ? '' : `<section class="modepick"><div><h2>How would you like it?</h2><p class="sub">${FUL.chosen ? (FUL.mode === 'delivery' ? 'Delivery to your address. ' : 'Pick up at the counter. ') + 'Tap to change.' : 'Choose before you add drinks. You can change it in your cart.'}</p></div>${modeChoices()}</section>`}
+        <div class="row" style="margin:28px 0 14px" id="menu-grid"><h2 style="margin:0">Our menu</h2><div class="chips">${cats.map((c) => `<button class="chip ${MCAT === c ? 'on' : ''}" data-a="mcat" data-id="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>
+        <div class="mgrid">${
+          list
+            .filter((m) => MCAT === 'All' || m.cat === MCAT)
+            .map(card)
+            .join('') || '<div class="empty">Nothing here yet.</div>'
+        }</div>
+        ${n ? `<div class="orderbar"><span>${I.cart}<b>${n} ${plural('drink', n)}</b> · ${peso((QUOTE || {}).total)}</span><button class="add" data-a="cart">Review order</button></div>` : ''}`;
+      };
+      const lockWrap = (inner, title, text, why) =>
+        `<div class="locked"><div class="ghostly" aria-hidden="true" inert>${inner}</div><div class="lockcard"><div><span class="lkbig">${I.lockBig}</span><h3>${esc(title)}</h3><p class="sub">${esc(text)}</p><div class="acts" style="justify-content:center"><button class="pri" data-a="signin" data-id="${why}">Log in</button><button data-a="signup" data-id="${why}">Create account</button></div></div></div></div>`;
+      function stampCard(pts) {
+        const filled = Math.min(10, Math.floor(pts / S.settings.pts));
+        return `<div class="stamps">${Array.from({ length: 10 }, (_, i) => `<div class="st ${i < filled ? 'on' : ''}">${i < filled ? I.bean : (i + 1) * S.settings.pts}</div>`).join('')}</div>`;
+      }
+      PAGES.rewards = () => {
+        const P = S.settings,
+          intro = `<div class="top"><div><h1>Rewards</h1><p class="sub">Earn <b>+${P.pts} points</b> each time an order is completed (per order, not per drink). At <b>${P.redeem} points</b> you can redeem a free drink.</p></div></div>`;
+        if (role() === 'guest')
+          return (
+            intro +
+            lockWrap(
+              `<div class="card"><div class="sub">Your points</div><div class="big">25</div>${stampCard(25)}<button class="pri" disabled>Redeem a free drink</button></div>`,
+              'Log in to collect points',
+              'Your stamp card and free-drink rewards live in your account.',
+              'rewards',
+            )
+          );
+        const pts = S.me.points,
+          mine = S.rewards || [],
+          used = S.me.usedVouchers || [];
+        return (
+          intro +
+          `<div class="card"><div class="row"><div><div class="sub">Your points</div><div class="big">${pts}</div></div><div style="text-align:right"><div class="sub">${pts >= P.redeem ? 'You have a free drink waiting!' : `${P.redeem - pts} more points · about ${Math.ceil((P.redeem - pts) / P.pts)} more orders`}</div><button class="sm" data-a="myqr" style="margin-top:8px">${I.qr} Member QR</button></div></div>${stampCard(pts)}<button class="add" data-a="redeem" ${pts >= P.redeem ? '' : 'disabled'}>Redeem ${P.redeem} points for a free drink</button></div>
+        <h2>Your free-drink codes</h2>${mine.length ? `<div class="vgrid">${mine.map((r) => `<div class="card ticket"><span class="code">${esc(r.code)}</span><span>One free drink, any drink on the menu</span><span>${r.used ? '<span class="pill used">Used</span>' : '<span class="pill ok">Ready to use</span>'} <span class="sub">${when(r.t)}</span></span>${r.used ? '' : `<button class="sm" data-a="userw" data-id="${esc(r.code)}">Use on my next order</button>`}</div>`).join('')}</div>` : `<div class="card empty">No codes yet. Redeem your points when you reach ${P.redeem}.</div>`}
+        <h2>Vouchers</h2><div class="vgrid">${S.vouchers.map((v) => `<div class="card ticket"><span class="code">${esc(v.code)}</span><span>${esc(v.desc)}</span><span class="sub">One use per account</span><button class="sm" data-a="vuse" data-id="${esc(v.code)}" ${used.includes(v.code) ? 'disabled' : ''}>${used.includes(v.code) ? 'Already used' : CART.voucher === v.code ? '✓ Added to your order' : 'Use this'}</button></div>`).join('')}</div>`
+        );
+      };
+      // order tracking, Grab-style: a progress bar with a little cup hopping to the next step
+      const STEPS = {
+        pickup: ['Placed', 'Preparing', 'Ready', 'Picked up'],
+        delivery: ['Placed', 'Preparing', 'On the way', 'Delivered'],
+      };
+      const STEP_OF = { placed: 0, preparing: 1, ready: 2, out: 2, completed: 3 };
+      const CUP =
+        '<svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true"><path class="steam" d="M15 4c-2 3 2 4 0 7M21 3c-2 3 2 4 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 15h22v9a9 9 0 0 1-9 9h-4a9 9 0 0 1-9-9z" fill="var(--cup)" stroke="currentColor" stroke-width="2"/><path d="M30 18h2.5a4 4 0 0 1 0 8H29" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 35h28" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+      const trackMsg = (o) =>
+        ({
+          placed: 'Order received. The café will start on it soon.',
+          preparing: 'Your drinks are being made.',
+          ready: 'Ready at the counter. Show ' + esc(o.no) + ' and pay when you collect it.',
+          out: 'On the way to ' + esc(o.address) + '.',
+          completed: o.fulfil === 'delivery' ? 'Delivered. Enjoy!' : 'Picked up. Enjoy!',
+        })[o.status] || '';
+      function tracker(o) {
+        const steps = STEPS[o.fulfil === 'delivery' ? 'delivery' : 'pickup'],
+          cur = STEP_OF[o.status] || 0,
+          seg = 100 / (steps.length - 1),
+          done = cur === steps.length - 1;
+        return `<div class="track" role="img" aria-label="${esc(o.no)}: ${steps[cur]}"><div class="rail"><div class="fill" style="width:${cur * seg}%"></div></div>${steps
+          .map(
+            (st, i) =>
+              `<div class="stop ${i < cur ? 'done' : ''} ${i === cur ? 'now' : ''}" style="left:${i * seg}%"><i></i><span>${st}</span></div>`,
+          )
+          .join(
+            '',
+          )}<div class="hopper ${done ? 'still' : ''}" style="left:${cur * seg}%;width:${done ? 0 : seg}%"><div class="cupmove"><div class="cuphop">${CUP}</div></div></div></div>`;
+      }
+      const orderLines = (x) =>
+        x.items
+          .map(
+            (i) =>
+              `<li><span>${i.qty}× ${esc(i.name)}${i.addons && i.addons.length ? `<em>${i.addons.map((a) => esc(a.name)).join(', ')}</em>` : ''}</span><b>${peso((i.price + (i.addons || []).reduce((t, a) => t + a.price, 0)) * i.qty)}</b></li>`,
+          )
+          .join('');
+      const liveCard = (x) =>
+        `<article class="ocard"><div class="ohead"><div><span class="ono">${esc(x.no)}</span><span class="otype">${x.fulfil === 'delivery' ? I.bike + ' Delivery' : I.bag + ' Pick up'}</span></div><span class="sub">${when(x.t)}</span></div><p class="omsg">${trackMsg(x)}</p>${tracker(x)}<ul class="olines">${orderLines(x)}</ul><div class="ofoot"><div><b>${peso(x.total)}</b><span class="sub">${x.fulfil === 'delivery' ? 'Cash to the rider' : 'Pay at the counter'} · +${S.settings.pts} points when completed</span></div>${x.status === 'placed' ? `<button class="sm danger" data-a="mycancel" data-id="${x.id}">Cancel order</button>` : ''}</div></article>`;
+      const pastRow = (x) =>
+        `<div class="prow"><div><b>${esc(x.no)}</b><span class="sub">${when(x.t)} · ${fulfilTag(x)}</span></div><div class="pitems">${itemsText(x.items)}</div><div class="pend"><b>${peso(x.total)}</b>${statusPill(x)}${x.pts ? `<span class="pill ok">+${x.pts}</span>` : ''}</div></div>`;
+      PAGES.myorders = () => {
+        const intro = `<div class="top"><div><h1>My orders</h1><p class="sub">Follow your order as the café makes it. You can cancel until they start.</p></div></div>`;
+        if (role() === 'guest') {
+          const demo = {
+            no: 'W-0012',
+            t: Date.now(),
+            fulfil: 'delivery',
+            status: 'preparing',
+            address: 'your address',
+            total: 230,
+            items: [{ qty: 1, name: 'Mocha Frappe', price: 165, addons: [] }],
+          };
+          return (
+            intro +
+            lockWrap(
+              liveCard(demo),
+              'Log in to see your orders',
+              'Your order history and live order status are tied to your account.',
+              'orders',
+            )
+          );
+        }
+        const mine = S.orders || [],
+          live = mine.filter(isActive),
+          past = mine.filter((x) => !isActive(x));
+        if (!mine.length)
+          return intro + '<div class="card empty">No orders yet. <a href="#menu">Browse the menu</a>.</div>';
+        return (
+          intro +
+          (live.length
+            ? `<h2 class="osec">In progress</h2><div class="olive">${live.map(liveCard).join('')}</div>`
+            : '') +
+          (past.length
+            ? `<h2 class="osec">Past orders</h2><div class="panel plist">${past.map(pastRow).join('')}</div>`
+            : '')
+        );
+      };
+
+      // ====================================================================
+      // 11. STAFF PAGES
+      // Where: #counter, #orders, #stock, #purchases, #requests (staff only)
+      // Staff run the floor. Anything they can't do themselves (reversing a
+      // record, adding a new item) goes to the admin as a request.
+      // ====================================================================
+      const F = {
+        stock: 'all',
+        stk: '',
+        ord: 'active',
+        ordq: '',
+        po: 'all',
+        cname: '',
+        pay: 'Cash',
+        member: '',
+        acc: 'all',
+        rec: 'orders',
+        recq: '',
+      };
+      let CLINES = [],
+        OPEN = null,
+        MEMBER = null;
+      const staffLine = (txt) => `<span class="perm">${I.key} ${txt}</span>`;
+      // the ingredients some lines would use (same rules as the server: swaps replace, extras add)
+      function needOf(lines) {
+        const need = {},
+          add = (id, n) => (need[id] = (need[id] || 0) + n);
+        lines.forEach((l) => {
+          const m = menuOf(l.drink);
+          if (!m) return;
+          const ads = l.addons.map(addonOf).filter(Boolean);
+          (m.lines || []).forEach((x) => {
+            const s = ads.find((a) => a.kind === 'swap' && String(a.replaces) === String(x.item));
+            add(s ? s.item : x.item, x.qty * l.qty);
+          });
+          ads.filter((a) => a.kind === 'extra').forEach((a) => add(a.item, a.qty * l.qty));
+        });
+        return need;
+      }
+      const staffFits = (lines) => {
+        const n = needOf(lines);
+        return Object.keys(n).every((k) => {
+          const i = itemOf(k);
+          return i && i.qty + 1e-9 >= n[k];
+        });
+      };
+      const missing = (m) => {
+        const l = (m.lines || []).find((x) => {
+          const i = itemOf(x.item);
+          return !i || i.qty + 1e-9 < x.qty;
+        });
+        return l ? itemName(l.item) : '';
+      };
+      const askRevBtn = (kind, id) =>
+        `<button class="xs" data-a="askrev" data-k="${kind}" data-id="${id}" title="Ask admin to reverse this">${I.send} Ask to reverse</button>`;
+      const pendingFor = (kind, id) =>
+        (S.requests || []).some(
+          (q) =>
+            q.kind === 'reversal' &&
+            q.refKind === kind &&
+            String(q.refId) === String(id) &&
+            q.status === 'pending',
+        );
+      const waitPill = '<span class="pill pending">Waiting for admin</span>';
+
+      PAGES.counter = () => {
+        const todays = (S.orders || []).filter((x) => isToday(x.t) && x.status !== 'cancelled');
+        const tot = CLINES.reduce((a, l) => a + lineUnit(l) * l.qty, 0);
+        const drink = (m) => {
+          const out = missing(m),
+            n = drinkCount(CLINES, m.id),
+            more = staffFits([...CLINES, { drink: m.id, qty: 1, addons: [] }]);
+          return `<div class="card dcard ${out ? 'off' : ''} ${n ? 'inc' : ''}">${n ? `<span class="badge in">${n}</span>` : ''}${artImg(m)}<h3>${esc(m.name)}</h3><span class="price" style="font-size:16px">${peso(m.price)}</span><button class="sm" data-a="cadd" data-id="${m.id}" ${more ? '' : 'disabled'}>${out ? 'Out: ' + esc(out) : more ? '+ Add' : 'Not enough stock'}</button></div>`;
+        };
+        const mem = MEMBER
+          ? `<div class="member"><div><b>${I.check} ${esc(MEMBER.name)}</b><span class="sub">${esc(MEMBER.code)} · ${MEMBER.points} pts · gets +${S.settings.pts} when completed</span>${MEMBER.active.length ? `<span class="sub">Also has: ${MEMBER.active.map((o) => `<a href="#orders">${esc(o.no)}</a> (${esc(o.status)})`).join(', ')}</span>` : ''}</div><button class="xs" data-a="mclear">Remove</button></div>`
+          : '';
+        return `<div class="top"><div><h1>Counter</h1><p class="sub">Ring up walk-in orders. Stock comes off when you place the order, and it joins the Orders queue.</p></div>${staffLine('Staff · reports to admin')}</div>
+        <div class="stats"><div class="stat"><b>${todays.length}</b><span>Orders today</span></div><div class="stat"><b>${todays.reduce((a, x) => a + x.items.reduce((b, i) => b + i.qty, 0), 0)}</b><span>Drinks sold today</span></div><div class="stat"><b>${peso(todays.reduce((a, x) => a + x.total, 0))}</b><span>Sales today</span></div><a class="stat" href="#orders" style="text-decoration:none"><b>${(S.orders || []).filter(isActive).length}</b><span>In the queue →</span></a></div>
+        <div class="cgrid"><div class="dgrid">${
+          S.menu
+            .filter((m) => m.active)
+            .map(drink)
+            .join('') || '<div class="empty">No drinks on the menu yet.</div>'
+        }</div>
+        <div class="card"><h3>Current order</h3>${
+          CLINES.length
+            ? CLINES.map((l, i) => {
+                const m = menuOf(l.drink);
+                return `<div class="cl">${artImg(m)}<div><b>${esc(m.name)}</b>${addonText(lineAddonNames(l))}<div class="sub">${peso(lineUnit(l) * l.qty)}</div></div><div class="qty"><button data-a="cldec" data-id="${i}" aria-label="One less">−</button><b>${l.qty}</b><button data-a="clinc" data-id="${i}" aria-label="One more">+</button></div></div>`;
+              }).join('')
+            : '<div class="empty" style="padding:18px 6px">Tap a drink to start an order.</div>'
+        }
+        <div class="field"><label for="memberin">Member QR (optional)</label><div class="vrow" style="margin-top:6px"><input id="memberin" data-f="member" value="${esc(F.member)}" placeholder="BRWD-XXXX-XXXX" autocomplete="off" autocapitalize="characters"><button type="button" data-a="mfind">Find</button><button type="button" data-a="mscan" title="Scan with the camera">${I.scan} Scan</button></div></div>${mem}
+        ${MEMBER ? '' : `<label>Customer name<input data-f="cname" value="${esc(F.cname)}" placeholder="e.g. Maria (optional)" maxlength="40" autocomplete="off"></label>`}
+        <label>Payment<select data-f="pay">${['Cash', 'GCash', 'Card'].map((p) => `<option ${F.pay === p ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+        <div class="sum t"><span>Total</span><span>${peso(tot)}</span></div><div class="acts"><button data-a="cclear" ${CLINES.length ? '' : 'disabled'}>Clear</button><button class="pri" data-a="cplace" ${CLINES.length ? '' : 'disabled'}>Place order</button></div></div></div>`;
+      };
+
+      PAGES.orders = () => {
+        const live = (S.orders || []).filter(isActive).sort((a, b) => a.t - b.t);
+        const qcard = (x) =>
+          `<div class="card qcard ${x.status}"><div class="row"><span class="src">${fulfilTag(x)} · ${esc(x.name)}</span>${statusPill(x)}</div><div class="row"><span class="qno">${esc(x.no)}</span><span class="sub">${ago(x.t)}</span></div><ul>${x.items.map((i) => `<li>${esc(i.name)} ×${i.qty}${i.addons.length ? `<div class="opts">${i.addons.map((a) => esc(a.name)).join(' · ')}</div>` : ''}</li>`).join('')}</ul>${x.fulfil === 'delivery' ? `<div class="deliv">${I.bike}<div><b>${esc(x.address)}</b><span>${esc(x.phone)}${x.note ? ' · ' + esc(x.note) : ''}</span></div></div>` : ''}<div class="row"><b>${peso(x.total)}</b><span class="sub">${esc(x.pay || '')}</span></div><div class="acts" style="margin-top:4px"><button class="sm danger" data-a="scancel" data-id="${x.id}">Cancel</button><button class="sm pri" data-a="snext" data-id="${x.id}">${nextLabel(x)}</button></div></div>`;
+        const f = F.ord,
+          qq = F.ordq.toLowerCase();
+        const hist = (S.orders || []).filter(
+          (x) =>
+            (f === 'all' || (f === 'active' ? isActive(x) : x.status === f)) &&
+            (!qq || (x.no + ' ' + x.name).toLowerCase().includes(qq)),
+        );
+        return `<div class="top"><div><h1>Orders</h1><p class="sub">Every customer order: online pickup, delivery and walk-in. Move each one along as you make it.</p></div>${staffLine('Mistake in a record? Ask admin to reverse it.')}</div>
+        <h2 style="margin-top:0">Queue <span class="sub">(${live.length})</span></h2>${live.length ? `<div class="queue">${live.map(qcard).join('')}</div>` : '<div class="card empty" style="margin-bottom:22px">No orders waiting. Nice and quiet.</div>'}
+        <div class="panel"><div class="bar"><b>Order history</b><div class="chips">${[
+          ['active', 'In progress'],
+          ['completed', 'Completed'],
+          ['cancelled', 'Cancelled'],
+          ['all', 'All'],
+        ]
+          .map(
+            (c) =>
+              `<button class="chip ${f === c[0] ? 'on' : ''}" data-a="ordf" data-id="${c[0]}">${c[1]}</button>`,
+          )
+          .join(
+            '',
+          )}</div><input data-f="ordq" value="${esc(F.ordq)}" placeholder="Search order # or name…" aria-label="Search orders"></div>
+        <div class="tw"><table><tr><th>Order #</th><th>Type</th><th>Customer</th><th>When</th><th>Items</th><th>Total</th><th>Status</th><th>By</th><th></th></tr>${hist.map((x) => `<tr><td><b>${esc(x.no)}</b></td><td>${fulfilTag(x)}</td><td>${esc(x.name)}</td><td>${when(x.t)}</td><td>${itemsText(x.items)}</td><td>${peso(x.total)}</td><td>${statusPill(x)}${x.status === 'cancelled' && x.cancelReason ? `<div class="sub" style="font-size:12px">${esc(x.cancelReason)}</div>` : ''}</td><td>${esc(x.cancelledBy || x.doneBy || x.by)}</td><td><span class="btns">${isActive(x) ? `<button class="xs danger" data-a="scancel" data-id="${x.id}">Cancel</button>` : ''}${pendingFor('order', x.id) ? waitPill : askRevBtn('order', x.id)}</span></td></tr>`).join('')}</table>${hist.length ? '' : '<div class="empty">No orders match.</div>'}</div></div>`;
+      };
+
+      PAGES.stock = () => {
+        const all = S.items || [],
+          f = F.stock,
+          low = all.filter((i) => stat(i) === 'low'),
+          out = all.filter((i) => stat(i) === 'out');
+        const rows = all.filter(
+          (i) => (f === 'all' || stat(i) === f) && i.name.toLowerCase().includes(F.stk.toLowerCase()),
+        );
+        const sc = (k, n, t, c) =>
+          `<button class="stat ${c} ${f === k ? 'on' : ''}" data-a="stockf" data-id="${k}"><b>${n}</b><span>${t}</span></button>`;
+        const restock = [...out, ...low];
+        const moves = (S.moves || []).slice(0, 40);
+        return `<div class="top"><div><h1>Stock</h1><p class="sub">What’s on hand, counted in the packs you actually buy: sacks, cartons, boxes. Add stock when deliveries come in; remove it for waste or spills.</p></div><div class="btns">${staffLine('New item needed? Ask admin.')}<button data-a="reqitem">${I.send} Request new item</button></div></div>
+        <div class="stats">${sc('all', all.length, 'All items', '')}${sc('ok', all.length - low.length - out.length, 'In stock', '')}${sc('low', low.length, 'Running low', 'low')}${sc('out', out.length, 'Out of stock', 'out')}</div>
+        ${restock.length ? `<div class="alert ${out.length ? 'out' : ''}">${I.info}<div><b>${restock.length} ${plural('item', restock.length)} need restocking:</b> ${restock.map((i) => `<span class="tag">${esc(i.name)} <em>${packs(i, i.qty)} left · alert at ${i.min} ${plural(i.pack, i.min)}</em></span>`).join('')}</div></div>` : ''}
+        <div class="panel"><div class="bar"><b>On hand</b><input data-f="stk" value="${esc(F.stk)}" placeholder="Search stock…" aria-label="Search stock"></div>
+        <div class="tw"><table><tr><th>Item</th><th>Comes in</th><th>On hand</th><th>Status</th><th>Alert below</th><th>Supplier</th><th>Adjust</th></tr>${rows.map((i) => `<tr><td><b>${esc(i.name)}</b><div class="sub" style="font-size:12px">${esc(i.cat || '')}</div></td><td>${esc(packLabel(i))}</td><td><b>${packs(i, i.qty)}</b><div class="sub" style="font-size:12px">${q3(i.qty)} ${esc(i.unit)} total</div></td><td><span class="pill ${stat(i)}">${STAT_LABEL[stat(i)]}</span></td><td>${i.min} ${plural(i.pack, i.min)}</td><td>${esc(supName(i.sup))}</td><td><span class="btns"><button class="xs" data-a="adj" data-id="${i.id}" data-d="1">+ Add</button><button class="xs" data-a="adj" data-id="${i.id}" data-d="-1">− Remove</button></span></td></tr>`).join('')}</table>${rows.length ? '' : '<div class="empty">Nothing here. All good!</div>'}</div></div>
+        <div class="panel"><div class="bar"><b>Stock changes</b><span class="sub">Manual adds, removals and deliveries. Stock used by orders shows on the order.</span></div><div class="tw"><table><tr><th>When</th><th>Item</th><th>Change</th><th>Reason</th><th>Note</th><th>By</th><th></th></tr>${moves
+          .map((m) => {
+            const i = itemOf(m.item);
+            return `<tr><td>${when(m.t)}</td><td>${esc(itemName(m.item))}</td><td><b style="color:${m.delta > 0 ? 'var(--ok)' : 'var(--bad)'}">${m.delta > 0 ? '+' : '−'}${packs(i, m.delta)}</b></td><td>${esc(m.reason)}</td><td>${esc(m.note || '—')}</td><td>${esc(m.by)}</td><td>${m.po ? '<span class="sub">Part of a purchase</span>' : pendingFor('move', m.id) ? waitPill : askRevBtn('move', m.id)}</td></tr>`;
+          })
+          .join(
+            '',
+          )}</table>${moves.length ? '' : '<div class="empty">No stock changes yet.</div>'}</div></div>`;
+      };
+
+      const poTotal = (o) => o.lines.reduce((a, l) => a + l.packs * l.cost, 0);
+      const PO_LABEL = {
+        pending: 'Pending',
+        transit: 'In transit',
+        received: 'Received',
+        cancelled: 'Cancelled',
+      };
+      PAGES.purchases = () => {
+        const live = S.purchases || [],
+          rows = live.filter((o) => F.po === 'all' || o.status === F.po),
+          mon = new Date().toISOString().slice(0, 7);
+        return `<div class="top"><div><h1>Purchases</h1><p class="sub">Purchase orders to your suppliers, by the sack, carton or box. Marking one <b>received</b> adds it to stock.</p></div><div class="btns">${staffLine('Mistake in a record? Ask admin to reverse it.')}<button class="pri" data-a="ponew">+ Record purchase</button></div></div>
+        <div class="stats"><div class="stat"><b>${live.length}</b><span>Purchases</span></div><div class="stat low"><b>${live.filter((o) => o.status === 'pending' || o.status === 'transit').length}</b><span>On the way</span></div><div class="stat"><b>${peso(live.filter((o) => o.status !== 'cancelled' && (o.date || '').startsWith(mon)).reduce((a, o) => a + poTotal(o), 0))}</b><span>Spent this month</span></div></div>
+        <div class="panel"><div class="bar"><div class="chips">${['all', 'pending', 'transit', 'received', 'cancelled'].map((c) => `<button class="chip ${F.po === c ? 'on' : ''}" data-a="pof" data-id="${c}">${c === 'all' ? 'All' : PO_LABEL[c]}</button>`).join('')}</div><span class="sub">Tap a row for details</span></div>
+        <div class="tw"><table><tr><th>PO #</th><th>Supplier</th><th>Ordered</th><th>Expected</th><th>Total</th><th>Status</th></tr>${rows
+          .map(
+            (o) =>
+              `<tr style="cursor:pointer" data-a="poopen" data-id="${o.id}"><td><b>${OPEN === String(o.id) ? '▾' : '▸'} ${esc(o.no)}</b></td><td>${esc(supName(o.sup))}</td><td>${esc(o.date)}</td><td>${esc(o.exp)}</td><td>${peso(poTotal(o))}</td><td><span class="pill ${o.status}">${PO_LABEL[o.status]}</span></td></tr>${
+                OPEN === String(o.id)
+                  ? `<tr class="x"><td colspan="6"><div class="row"><span class="sub">Recorded by <b>${esc(o.by)}</b> · ${esc(o.pay)}${o.receivedBy ? ' · received by <b>' + esc(o.receivedBy) + '</b>' : ''}${o.cancelledBy ? ' · cancelled by <b>' + esc(o.cancelledBy) + '</b>' + (o.cancelReason ? ' (' + esc(o.cancelReason) + ')' : '') : ''}${o.notes ? ' · “' + esc(o.notes) + '”' : ''}</span><span class="btns">${o.status === 'pending' ? `<button class="xs" data-a="potransit" data-id="${o.id}">Mark in transit</button>` : ''}${o.status === 'pending' || o.status === 'transit' ? `<button class="xs pri" data-a="porecv" data-id="${o.id}">Mark received</button><button class="xs" data-a="poedit" data-id="${o.id}">Edit</button><button class="xs danger" data-a="pocancel" data-id="${o.id}">Cancel</button>` : ''}${pendingFor('purchase', o.id) ? waitPill : askRevBtn('purchase', o.id)}</span></div><ul class="sub" style="margin:8px 0 0">${o.lines
+                      .map((l) => {
+                        const i = itemOf(l.item);
+                        return `<li>${esc(itemName(l.item))}: ${l.packs} ${i ? plural(i.pack, l.packs) : ''} × ${peso(l.cost)} = ${peso(l.packs * l.cost)}</li>`;
+                      })
+                      .join('')}</ul></td></tr>`
+                  : ''
+              }`,
+          )
+          .join('')}</table>${rows.length ? '' : '<div class="empty">No purchases here.</div>'}</div></div>`;
+      };
+
+      const REQ_STATUS = { pending: 'Waiting', approved: 'Approved', declined: 'Declined' };
+      const REF_LABEL = { order: 'order', purchase: 'purchase', move: 'stock change' };
+      const reqWhat = (q) =>
+        q.kind === 'reversal'
+          ? `Reverse <b>${esc(q.refNo || '(deleted record)')}</b> <span class="sub">(${REF_LABEL[q.refKind] || 'record'})</span>`
+          : `Add new item <b>${esc(q.refNo)}</b> <span class="sub">(${esc(q.data.pack)} of ${q3(q.data.size)} ${esc(q.data.unit)})</span>`;
+      PAGES.requests = () => {
+        const mine = S.requests || [];
+        return `<div class="top"><div><h1>My requests</h1><p class="sub">Things only an admin can do. Send them a request, and you’ll see their answer here.</p></div><button data-a="reqitem">${I.send} Request new item</button></div>
+        <div class="relate card"><div class="who-box">${roleBadge('staff')}<b>You</b><span>Record orders, stock and purchases</span></div><div class="arrow">${I.send}<span>requests</span></div><div class="who-box">${roleBadge('admin')}<b>Admin</b><span>Approves, reverses records, adds items</span></div></div>
+        <div class="panel"><div class="tw"><table><tr><th>Sent</th><th>Request</th><th>Your reason</th><th>Status</th></tr>${mine.map((q) => `<tr><td>${when(q.t)}</td><td>${reqWhat(q)}</td><td>${esc(q.reason || '—')}</td><td><span class="pill ${q.status === 'approved' ? 'ok' : q.status === 'declined' ? 'out' : 'pending'}">${REQ_STATUS[q.status]}</span>${q.resolvedBy && !q.note ? `<div class="sub" style="font-size:12px">${esc(q.resolvedBy)} · ${ago(q.resolvedAt)}</div>` : ''}${noteBox(q)}</td></tr>`).join('')}</table>${mine.length ? '' : '<div class="empty">No requests yet. Use “Ask to reverse” on a record, or request a new item.</div>'}</div></div>`;
+      };
+
+      // ====================================================================
+      // 12. ADMIN PAGES
+      // Where: #overview, #review, #records, #drinks, #items, #suppliers, #accounts
+      // The admin oversees staff: reviews their records, answers their
+      // requests, and owns the catalog and accounts. No counter or stock work.
+      // ====================================================================
+      PAGES.overview = () => {
+        const today = (S.orders || []).filter((o) => !o.reversed && isToday(o.t)),
+          done = today.filter((o) => o.status !== 'cancelled');
+        const pend = (S.requests || []).filter((q) => q.status === 'pending');
+        const staff = (S.users || []).filter((u) => u.role === 'staff');
+        const acts = (name) => (S.log || []).filter((l) => l.u === name && isToday(l.t));
+        const restock = (S.items || []).filter((i) => stat(i) !== 'ok');
+        return `<div class="top"><div><h1>Overview</h1><p class="sub">You oversee the café. Staff run the floor; their records and requests come to you here.</p></div></div>
+        <div class="stats"><div class="stat"><b>${peso(done.reduce((a, o) => a + o.total, 0))}</b><span>Sales today</span></div><div class="stat"><b>${done.length}</b><span>Orders today</span></div><div class="stat"><b>${(S.orders || []).filter(isActive).length}</b><span>In the queue now</span></div><a class="stat ${pend.length ? 'low' : ''}" href="#review" style="text-decoration:none"><b>${pend.length}</b><span>Requests waiting →</span></a></div>
+        <div class="ogrid"><div>
+          <div class="panel"><div class="bar"><b>Waiting for you</b><a href="#review" class="sub">All requests →</a></div>${pend.length ? pend.slice(0, 5).map(reqRow).join('') : '<div class="empty">Nothing waiting. Staff haven’t asked for anything.</div>'}</div>
+          <div class="panel"><div class="bar"><b>Latest orders</b><a href="#records" class="sub">All records →</a></div><div class="tw"><table>${(
+            S.orders || []
+          )
+            .filter((o) => !o.reversed)
+            .slice(0, 6)
+            .map(
+              (o) =>
+                `<tr><td><b>${esc(o.no)}</b></td><td>${fulfilTag(o)} · ${esc(o.name)}</td><td>${peso(o.total)}</td><td>${statusPill(o)}</td></tr>`,
+            )
+            .join('')}</table></div></div>
+        </div><div>
+          <div class="panel team"><div class="bar"><b>Your team</b><button class="xs pri" data-a="unew">+ Add staff</button></div><div class="tree"><div class="node admin">${roleBadge('admin')}<b>${esc(S.me.name)} (you)</b><span>Approves requests · reverses records · catalog & accounts</span></div><div class="branch">${
+            staff
+              .map((u) => {
+                const a = acts(u.name);
+                return `<div class="node">${roleBadge('staff')}<b>${esc(u.name)}</b><span>${a.length} ${plural('action', a.length)} today${a[0] ? ' · last: ' + esc(a[0].m) : ''}</span></div>`;
+              })
+              .join('') || '<div class="node"><span>No staff accounts yet.</span></div>'
+          }</div></div></div>
+          <div class="panel"><div class="bar"><b>Shop QR code</b><span class="sub">Print it for the counter or tables</span></div><div style="padding:16px 18px">${siteQrCard('Scan to open BRWD.', 'Customers scan this with their phone camera to open the menu and order. Their phone must be on the café’s Wi-Fi.')}</div></div>
+          <div class="panel"><div class="bar"><b>Stock to watch</b><span class="sub">Staff restock through Purchases</span></div>${restock.length ? `<div class="tw"><table>${restock.map((i) => `<tr><td><b>${esc(i.name)}</b></td><td>${packs(i, i.qty)}</td><td><span class="pill ${stat(i)}">${STAT_LABEL[stat(i)]}</span></td></tr>`).join('')}</table></div>` : '<div class="empty">Everything is well stocked.</div>'}</div>
+        </div></div>`;
+      };
+      // the admin's note, folded into a small dropdown
+      const noteBox = (q) =>
+        q.note
+          ? `<details class="notebox"><summary>Admin’s note</summary><div>“${esc(q.note)}”${q.resolvedBy ? `<span>${esc(q.resolvedBy)} · ${ago(q.resolvedAt)}</span>` : ''}</div></details>`
+          : '';
+      const reqRow = (q) =>
+        `<div class="req"><div><div>${reqWhat(q)}</div><div class="sub">From <b>${esc(q.by)}</b> · ${ago(q.t)}${q.reason ? ' · “' + esc(q.reason) + '”' : ''}</div></div>${q.status === 'pending' ? `<span class="btns"><button class="xs danger" data-a="reqno" data-id="${q.id}">Decline</button><button class="xs pri" data-a="reqyes" data-id="${q.id}">${q.kind === 'reversal' ? 'Approve & reverse' : 'Approve & add'}</button></span>` : `<span><span class="pill ${q.status === 'approved' ? 'ok' : 'out'}">${REQ_STATUS[q.status]}</span>${noteBox(q)}</span>`}</div>`;
+      PAGES.review = () => {
+        const all = S.requests || [],
+          pend = all.filter((q) => q.status === 'pending'),
+          done = all.filter((q) => q.status !== 'pending');
+        return `<div class="top"><div><h1>Requests from staff</h1><p class="sub">Staff can’t reverse records or add new inventory items themselves, so they ask you here.</p></div></div>
+        <div class="panel"><div class="bar"><b>Waiting</b><span class="sub">${pend.length}</span></div>${pend.length ? pend.map(reqRow).join('') : '<div class="empty">Nothing waiting.</div>'}</div>
+        <div class="panel"><div class="bar"><b>Answered</b><span class="sub">${done.length}</span></div>${done.length ? done.map(reqRow).join('') : '<div class="empty">No answered requests yet.</div>'}</div>`;
+      };
+      PAGES.records = () => {
+        const t = F.rec,
+          qq = F.recq.toLowerCase(),
+          match = (s) => !qq || String(s).toLowerCase().includes(qq);
+        const tabs = [
+          ['orders', 'Orders'],
+          ['purchases', 'Purchases'],
+          ['moves', 'Stock changes'],
+          ['reversed', 'Reversed'],
+          ['cancelled', 'Cancelled'],
+          ['log', 'Activity log'],
+        ];
+        const revBtn = (kind, id) =>
+          `<button class="xs grave" data-a="reverse" data-k="${kind}" data-id="${id}">Reverse</button>`;
+        const delBtn = (kind, id) =>
+          `<button class="xs danger" data-a="rdel" data-k="${kind}" data-id="${id}">Delete permanently</button>`;
+        let body = '';
+        if (t === 'orders') {
+          const L = (S.orders || []).filter((o) => !o.reversed && match(o.no + o.name));
+          body = `<table><tr><th>Order #</th><th>Type</th><th>Customer</th><th>When</th><th>Items</th><th>Total</th><th>Status</th><th>By</th><th></th></tr>${L.map((o) => `<tr><td><b>${esc(o.no)}</b></td><td>${fulfilTag(o)}</td><td>${esc(o.name)}</td><td>${when(o.t)}</td><td>${itemsText(o.items)}</td><td>${peso(o.total)}</td><td>${statusPill(o)}</td><td>${esc(o.cancelledBy || o.doneBy || o.by)}</td><td>${revBtn('order', o.id)}</td></tr>`).join('')}</table>`;
+        }
+        if (t === 'purchases') {
+          const L = (S.purchases || []).filter((p) => !p.reversed && match(p.no + supName(p.sup)));
+          body = `<table><tr><th>PO #</th><th>Supplier</th><th>Ordered</th><th>Total</th><th>Status</th><th>By</th><th></th></tr>${L.map((p) => `<tr><td><b>${esc(p.no)}</b></td><td>${esc(supName(p.sup))}</td><td>${esc(p.date)}</td><td>${peso(poTotal(p))}</td><td><span class="pill ${p.status}">${PO_LABEL[p.status]}</span></td><td>${esc(p.by)}</td><td>${revBtn('purchase', p.id)}</td></tr>`).join('')}</table>`;
+        }
+        if (t === 'moves') {
+          const L = (S.moves || []).filter((m) => !m.reversed && match(itemName(m.item) + m.reason));
+          body = `<table><tr><th>When</th><th>Item</th><th>Change</th><th>Reason</th><th>By</th><th></th></tr>${L.map((m) => `<tr><td>${when(m.t)}</td><td>${esc(itemName(m.item))}</td><td><b>${m.delta > 0 ? '+' : '−'}${packs(itemOf(m.item), m.delta)}</b></td><td>${esc(m.reason)}${m.note ? ' · ' + esc(m.note) : ''}</td><td>${esc(m.by)}</td><td>${m.po ? '<span class="sub">Reverse the purchase instead</span>' : revBtn('move', m.id)}</td></tr>`).join('')}</table>`;
+        }
+        if (t === 'reversed' || t === 'cancelled') {
+          const V =
+            t === 'reversed'
+              ? [
+                  ...(S.orders || [])
+                    .filter((o) => o.reversed)
+                    .map((o) => [
+                      'order',
+                      o.id,
+                      'Order',
+                      o.no,
+                      o.name + ' · ' + peso(o.total),
+                      o.reversedBy,
+                      o.reverseReason,
+                      o.reversedAt,
+                      true,
+                    ]),
+                  ...(S.purchases || [])
+                    .filter((p) => p.reversed)
+                    .map((p) => [
+                      'purchase',
+                      p.id,
+                      'Purchase',
+                      p.no,
+                      supName(p.sup) + ' · ' + peso(poTotal(p)),
+                      p.reversedBy,
+                      p.reverseReason,
+                      p.reversedAt,
+                      true,
+                    ]),
+                  ...(S.moves || [])
+                    .filter((m) => m.reversed)
+                    .map((m) => [
+                      'move',
+                      m.id,
+                      'Stock change',
+                      (m.delta > 0 ? '+' : '−') + packs(itemOf(m.item), m.delta),
+                      itemName(m.item) + ' · ' + m.reason,
+                      m.reversedBy,
+                      m.reverseReason,
+                      m.reversedAt,
+                      !m.po,
+                    ]),
+                ]
+              : [
+                  ...(S.orders || [])
+                    .filter((o) => !o.reversed && o.status === 'cancelled')
+                    .map((o) => [
+                      'order',
+                      o.id,
+                      'Order',
+                      o.no,
+                      o.name + ' · ' + peso(o.total),
+                      o.cancelledBy,
+                      o.cancelReason,
+                      o.cancelledAt,
+                      true,
+                    ]),
+                  ...(S.purchases || [])
+                    .filter((p) => !p.reversed && p.status === 'cancelled')
+                    .map((p) => [
+                      'purchase',
+                      p.id,
+                      'Purchase',
+                      p.no,
+                      supName(p.sup) + ' · ' + peso(poTotal(p)),
+                      p.cancelledBy,
+                      p.cancelReason,
+                      p.cancelledAt,
+                      true,
+                    ]),
+                ];
+          V.sort((a, b) => (b[7] || 0) - (a[7] || 0));
+          body = `<table><tr><th>Type</th><th>Record</th><th>Details</th><th>By</th><th>Reason</th><th>When</th><th></th></tr>${V.filter(
+            (r) => match(r[3] + r[4]),
+          )
+            .map(
+              (r) =>
+                `<tr><td>${r[2]}</td><td><b>${esc(r[3])}</b></td><td class="sub">${esc(r[4])}</td><td>${esc(r[5] || '—')}</td><td>${esc(r[6] || '—')}</td><td>${r[7] ? when(r[7]) : '—'}</td><td>${r[8] ? delBtn(r[0], r[1]) : '<span class="sub">Goes with its purchase</span>'}</td></tr>`,
+            )
+            .join('')}</table>${V.length ? '' : `<div class="empty">Nothing ${t}.</div>`}`;
+        }
+        if (t === 'log')
+          body = `<table><tr><th>When</th><th>Who</th><th>Role</th><th>What</th></tr>${(S.log || [])
+            .filter((l) => match(l.u + l.m))
+            .slice(0, 150)
+            .map(
+              (l) =>
+                `<tr><td>${when(l.t)}</td><td><b>${esc(l.u)}</b></td><td>${l.r ? roleBadge(l.r) : ''}</td><td>${esc(l.m)}</td></tr>`,
+            )
+            .join('')}</table>`;
+        return `<div class="top"><div><h1>Records</h1><p class="sub">Everything staff recorded, and the activity log of who did what. You can reverse a record that was entered by mistake.</p></div><button data-a="reset">Reset demo data</button></div>
+        <div class="defs"><div class="card"><b>Cancel</b> <span class="pill cancelled">Staff</span><p class="sub" style="margin:6px 0 0">The order or purchase isn’t going ahead. Stock is put back and it stays in history as <i>Cancelled</i>.</p></div><div class="card"><b>Reverse</b> <span class="pill reversed" style="text-decoration:none">Admin</span><p class="sub" style="margin:6px 0 0">The record itself was a mistake. It’s taken out of history and totals, its stock (and an order’s points) are put back, and a reason is saved. Staff ask for this through a request.</p></div><div class="card"><b>Delete permanently</b> <span class="pill reversed" style="text-decoration:none">Admin</span><p class="sub" style="margin:6px 0 0">Removes a reversed or cancelled record completely. This can’t be undone.</p></div></div>
+        <div class="panel"><div class="bar"><div class="chips">${tabs.map((x) => `<button class="chip ${t === x[0] ? 'on' : ''}" data-a="recf" data-id="${x[0]}">${x[1]}</button>`).join('')}</div><input data-f="recq" value="${esc(F.recq)}" placeholder="Search…" aria-label="Search records"></div><div class="tw">${body}</div></div>`;
+      };
+      const addonRule = (a) =>
+        a.kind === 'swap'
+          ? 'Replaces ' + esc(itemName(a.replaces)) + ' with ' + esc(itemName(a.item))
+          : 'Adds ' + esc(amt(a.qty, (itemOf(a.item) || {}).unit || '')) + ' of ' + esc(itemName(a.item));
+      PAGES.drinks =
+        () => `<div class="top"><div><h1>Menu & recipes</h1><p class="sub">Add drinks, set prices, and choose which ingredients each one uses. Stock is taken off using these recipes.</p></div><button class="pri" data-a="dnew">+ Add drink</button></div>
+        <div class="rgrid">${S.menu
+          .map(
+            (m) =>
+              `<div class="card rcard ${m.active ? '' : 'off'}"><div class="media">${artImg(m)}</div><div class="rbody"><div class="row"><span class="cat">${esc(m.cat)}</span><span class="pill ${m.active ? 'ok' : 'used'}">${m.active ? 'On menu' : 'Hidden'}</span></div><div class="row"><h3 style="margin:2px 0">${esc(m.name)}</h3><span class="price">${peso(m.price)}</span></div><ul class="rlist">${(
+                m.lines || []
+              )
+                .map((l) => {
+                  const i = itemOf(l.item);
+                  return `<li><span>${esc(itemName(l.item))}</span><b>${esc(amt(l.qty, i ? i.unit : ''))}</b></li>`;
+                })
+                .join(
+                  '',
+                )}</ul><div class="cardacts"><button class="xs" data-a="dedit" data-id="${m.id}">Edit</button><button class="xs" data-a="dtoggle" data-id="${m.id}" title="${m.active ? 'Hide from the customer menu' : 'Show on the customer menu'}">${m.active ? 'Hide' : 'Show'}</button><button class="xs danger" data-a="ddel" data-id="${m.id}">Delete</button></div></div></div>`,
+          )
+          .join('')}</div>
+        <div class="panel" style="margin-top:26px"><div class="bar"><b>Drink options</b><span class="sub">What customers can change: swaps (oat milk) and add-ons (extra shot). Each uses inventory.</span><button class="sm pri" data-a="anew">+ Add option</button></div><div class="tw"><table><tr><th>Option</th><th>Type</th><th>Price</th><th>What it does to stock</th><th>Status</th><th></th></tr>${(S.addons || []).map((a) => `<tr><td><b>${esc(a.name)}</b></td><td>${a.kind === 'swap' ? 'Swap' : 'Add-on'}</td><td>+${peso(a.price)}</td><td>${addonRule(a)}</td><td><span class="pill ${a.active ? 'ok' : 'used'}">${a.active ? 'Offered' : 'Hidden'}</span></td><td><span class="btns eq"><button class="xs" data-a="aedit" data-id="${a.id}">Edit</button><button class="xs danger" data-a="adel" data-id="${a.id}">Delete</button></span></td></tr>`).join('')}</table>${(S.addons || []).length ? '' : '<div class="empty">No options yet.</div>'}</div></div>
+        <div class="panel"><div class="bar"><b>Vouchers</b><button class="sm pri" data-a="vnew">+ Add voucher</button></div><div class="tw"><table><tr><th>Code</th><th>What customers see</th><th>Discount</th><th>Minimum spend</th><th>First order only</th><th></th></tr>${S.vouchers.map((v) => `<tr><td><b>${esc(v.code)}</b></td><td>${esc(v.desc)}</td><td>${v.type === 'pct' ? v.val + '%' : peso(v.val)}</td><td>${peso(v.min)}</td><td>${v.first ? 'Yes' : 'No'}</td><td><span class="btns eq"><button class="xs" data-a="vedit" data-id="${v.id}">Edit</button><button class="xs danger" data-a="vdel" data-id="${v.id}">Delete</button></span></td></tr>`).join('')}</table></div></div>`;
+      PAGES.items =
+        () => `<div class="top"><div><h1>Inventory items</h1><p class="sub">The catalog of everything you stock, and how it comes packed (a 5 kg sack, a 1 L carton, a box of 50). Staff adjust amounts on their Stock page.</p></div><button class="pri" data-a="inew">+ Add item</button></div>
+        <div class="panel"><div class="tw"><table><tr><th>Item</th><th>Category</th><th>Comes in</th><th>On hand</th><th>Alert below</th><th>Supplier</th><th>Used in</th><th></th></tr>${(
+          S.items || []
+        )
+          .map((i) => {
+            const used = S.menu.filter((m) => (m.lines || []).some((l) => String(l.item) === String(i.id)));
+            const opt = (S.addons || []).filter((a) => String(a.item) === String(i.id));
+            return `<tr><td><b>${esc(i.name)}</b></td><td>${esc(i.cat)}</td><td>${esc(packLabel(i))}</td><td>${packs(i, i.qty)}</td><td>${i.min} ${plural(i.pack, i.min)}</td><td>${esc(supName(i.sup))}</td><td class="sub">${used.length ? used.length + ' ' + plural('drink', used.length) : '—'}${opt.length ? ' · ' + opt.map((a) => esc(a.name)).join(', ') : ''}</td><td><span class="btns eq"><button class="xs" data-a="iedit" data-id="${i.id}">Edit</button><button class="xs danger" data-a="idel" data-id="${i.id}">Delete</button></span></td></tr>`;
+          })
+          .join('')}</table></div></div>`;
+      PAGES.suppliers =
+        () => `<div class="top"><div><h1>Suppliers</h1><p class="sub">Who you buy from. Each inventory item has a usual supplier; inactive suppliers can’t be picked for new purchases.</p></div><button class="pri" data-a="snew">+ Add supplier</button></div>
+        <div class="panel"><div class="tw"><table><tr><th>Supplier</th><th>Contact</th><th>Phone</th><th>Address</th><th>Supplies</th><th>Status</th><th></th></tr>${(
+          S.suppliers || []
+        )
+          .map((s) => {
+            const its = (S.items || []).filter((i) => String(i.sup) === String(s.id));
+            return `<tr><td><b>${esc(s.name)}</b></td><td>${esc(s.contact)}</td><td>${esc(s.phone)}</td><td>${esc(s.addr)}</td><td class="sub">${its.map((i) => esc(i.name)).join(', ') || '—'}</td><td><span class="pill ${s.status}">${cap(s.status)}</span></td><td><span class="btns eq"><button class="xs" data-a="supedit" data-id="${s.id}">Edit</button><button class="xs danger" data-a="supdel" data-id="${s.id}">Delete</button></span></td></tr>`;
+          })
+          .join('')}</table></div></div>`;
+      PAGES.accounts = () => {
+        const U = S.users || [],
+          rows = U.filter((u) => F.acc === 'all' || u.role === F.acc);
+        return `<div class="top"><div><h1>Accounts</h1><p class="sub">Everyone who can log in. Admins oversee staff; staff run the floor; customers order.</p></div><button class="pri" data-a="unew">+ Add account</button></div>
+        <div class="panel"><div class="bar"><div class="chips">${[
+          ['all', 'All'],
+          ['customer', 'Customers'],
+          ['staff', 'Staff'],
+          ['admin', 'Admins'],
+        ]
+          .map(
+            (c) =>
+              `<button class="chip ${F.acc === c[0] ? 'on' : ''}" data-a="accf" data-id="${c[0]}">${c[1]} <span class="sub">${c[0] === 'all' ? U.length : U.filter((u) => u.role === c[0]).length}</span></button>`,
+          )
+          .join('')}</div></div>
+        <div class="tw"><table><tr><th>Name</th><th>Username</th><th>Role</th><th>Member code</th><th>Points</th><th>Joined</th><th></th></tr>${rows.map((u) => `<tr><td><b>${esc(u.name)}</b>${u.id === S.me.id ? ' <span class="sub">(you)</span>' : ''}</td><td>@${esc(u.user)}</td><td>${roleBadge(u.role)}</td><td class="sub">${esc(u.member || '—')}</td><td>${u.role === 'customer' ? u.points : '—'}</td><td>${when(u.t)}</td><td><span class="btns eq"><button class="xs" data-a="uedit" data-id="${u.id}">Edit</button>${u.id === S.me.id ? '' : `<button class="xs danger" data-a="udel" data-id="${u.id}">Delete</button>`}</span></td></tr>`).join('')}</table></div></div>`;
+      };
+
+      // ====================================================================
+      // 13. LOGIN SCREEN
+      // Where: #welcome (shown first when nobody is signed in)
+      // ====================================================================
+      PAGES.welcome = () => {
+        const picks = ['latte', 'macchiato', 'frappe']
+          .map((a) => S.menu.find((m) => m.art === a))
+          .filter(Boolean);
+        return `<div class="welcome"><section class="wl-intro"><div class="eyebrow">BRWD. Coffee House</div><h1>Slow coffee,<br>warm cups.</h1><p>Order ahead for pickup or delivery, skip the line, and collect points toward a free drink. Staff and admins log in here too.</p><div class="wl-cups">${picks.map((m) => `<figure>${artImg(m)}<figcaption><b>${esc(m.name)}</b>${peso(m.price)}</figcaption></figure>`).join('')}</div>${siteQrCard('On your phone?', 'Scan this with your camera to open BRWD. Use the café’s Wi-Fi.')}</section>
+        <section class="card wl-card"><h2>Welcome to BRWD.</h2><div id="authbox">${authHtml(true)}</div><div class="or">or</div><button type="button" class="wide" data-a="guest">Continue as guest</button><p class="hint" style="margin-top:8px;text-align:center">Guests can browse the menu. You’ll be asked to log in before you order.</p></section></div>`;
+      };
+
+      // ====================================================================
+      // 14. FORMS
+      // Where: pop-ups opened from staff and admin pages
+      // Add/remove stock, record a purchase, add or edit a drink, drink option,
+      // item, supplier, account or voucher, and staff requests.
+      // ====================================================================
+      function adjForm(id, dir) {
+        const i = itemOf(id);
+        if (!i) return;
+        const reasons =
+          dir > 0
+            ? ['Delivery received', 'Count correction', 'Returned to shelf', 'Other']
+            : ['Used in prep', 'Waste / spoiled', 'Spilled / broken', 'Count correction', 'Other'];
+        form(
+          (dir > 0 ? 'Add stock · ' : 'Remove stock · ') + i.name,
+          [
+            {
+              k: 'packs',
+              l: 'Whole ' + plural(i.pack, 2) + ' (' + q3(i.size) + ' ' + i.unit + ' each)',
+              t: 'number',
+              req: false,
+              ph: '0',
+            },
+            {
+              k: 'loose',
+              l: 'Plus a loose amount (' + i.unit + ')',
+              t: 'number',
+              req: false,
+              ph: '0',
+              hint: 'For an opened ' + i.pack + '.',
+            },
+            { k: 'reason', l: 'Reason', t: 'select', o: reasons.map((r) => [r, r]) },
+            { k: 'note', l: 'Note (optional)', req: false },
+          ],
+          { packs: '', loose: '', reason: reasons[0], note: '' },
+          (o) =>
+            run(
+              'stockAdjust',
+              { item: i.id, dir, ...o },
+              (d) => (dir > 0 ? 'Added to ' : 'Removed from ') + d.name,
+            ),
+          `On hand now: <b>${packs(i, i.qty)}</b> (${q3(i.qty)} ${esc(i.unit)})`,
+        );
+      }
+      function lineRow(kind, l) {
+        const opts = (S.items || [])
+          .map(
+            (i) =>
+              `<option value="${i.id}" data-f="${unitFactor(i.unit)}" ${String(i.id) === String(l.item) ? 'selected' : ''}>${esc(i.name)} · ${kind === 'r' ? esc(smallUnit(i.unit)) : esc(packLabel(i))}</option>`,
+          )
+          .join('');
+        const sel = itemOf(l.item),
+          shown =
+            kind === 'r' && l.qty !== '' && l.qty != null && sel ? q3(l.qty * unitFactor(sel.unit)) : l.qty;
+        return `<div class="ln ${kind === 'r' ? 'r' : ''}"><select name="i" aria-label="Item">${opts}</select><input name="q" type="number" step="any" min="0" value="${shown == null ? '' : shown}" aria-label="${kind === 'r' ? 'Amount per drink' : 'Number of packs'}" placeholder="${kind === 'r' ? 'per drink' : 'packs'}">${kind === 'o' ? `<input name="c" type="number" step="any" min="0" value="${l.cost || ''}" aria-label="Cost per pack" placeholder="₱ per pack">` : ''}<button type="button" class="xs danger" data-a="rmline" aria-label="Remove line">✕</button></div>`;
+      }
+      const readLines = (kind) =>
+        $$('#lines .ln').map((r) => ({
+          item: r.querySelector('[name=i]').value,
+          [kind === 'r' ? 'qty' : 'packs']:
+            (parseFloat(r.querySelector('[name=q]').value) || 0) /
+            (kind === 'r' ? Number(r.querySelector('[name=i]').selectedOptions[0].dataset.f) || 1 : 1),
+          ...(kind === 'o' ? { cost: parseFloat(r.querySelector('[name=c]').value) || 0 } : {}),
+        }));
+      function poForm(id) {
+        const t = new Date().toISOString().slice(0, 10),
+          o = byId(S.purchases, id);
+        const v = o || {
+          no: '',
+          sup: ((S.suppliers || []).find((s) => s.status === 'active') || {}).id,
+          date: t,
+          exp: t,
+          status: 'pending',
+          pay: 'Cash on Delivery',
+          notes: '',
+          lines: [{ item: ((S.items || [])[0] || {}).id, packs: 1, cost: '' }],
+        };
+        const sups = (S.suppliers || []).filter(
+          (s) => s.status === 'active' || String(s.id) === String(v.sup),
+        );
+        show(
+          `<h2>${o ? 'Edit purchase ' + esc(o.no) : 'Record a purchase'}</h2><form class="f" id="pof"><label>Supplier<select name="sup">${sups.map((s) => `<option value="${s.id}" ${String(s.id) === String(v.sup) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label><label>PO number<input name="no" value="${esc(v.no)}" placeholder="Leave blank to number it for you"></label><label>Order date<input name="date" type="date" value="${esc(v.date)}" required></label><label>Expected delivery<input name="exp" type="date" value="${esc(v.exp)}"></label><label>Status<select name="status">${['pending', 'transit', 'received'].map((s) => `<option value="${s}" ${s === v.status ? 'selected' : ''}>${PO_LABEL[s]}</option>`).join('')}</select></label><label>Payment<select name="pay">${['Cash on Delivery', 'Bank Transfer', 'GCash', 'Cheque'].map((p) => `<option ${p === v.pay ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+        <div class="w"><div class="sub" style="font-size:12px;margin-bottom:6px">Item · how many packs (sacks, cartons, boxes…) · cost per pack</div><div id="lines">${v.lines.map((l) => lineRow('o', { item: l.item, qty: l.packs, cost: l.cost })).join('')}</div><button type="button" class="sm" data-a="addline" data-k="o">+ Add item</button><p style="text-align:right;margin:10px 0 0">Total <b id="pot" style="font-size:20px;color:var(--accent-2)"></b></p></div>
+        <label class="w">Notes<textarea name="notes" rows="2" placeholder="Delivery instructions, anything worth remembering">${esc(v.notes)}</textarea></label><p class="sub w" style="margin:0">Choosing <b>Received</b> adds these packs to stock straight away.</p><div class="err w" id="ferr"></div><div class="acts w"><button type="button" data-a="close">Cancel</button><button class="pri">Save</button></div></form>`,
+          true,
+        );
+        const calc = () => {
+          const e = $('#pot');
+          if (e) e.textContent = peso(readLines('o').reduce((a, l) => a + l.packs * l.cost, 0));
+        };
+        $('#dlg').oninput = calc;
+        calc();
+        $('#pof').onsubmit = async (e) => {
+          e.preventDefault();
+          const g = (n) => e.target[n].value.trim();
+          const err = await run(
+            'purchaseSave',
+            {
+              id: o ? o.id : 0,
+              supplier: g('sup'),
+              no: g('no'),
+              date: g('date'),
+              exp: g('exp'),
+              status: g('status'),
+              pay: g('pay'),
+              notes: g('notes'),
+              lines: readLines('o'),
+            },
+            (d) => 'Saved ' + d.no,
+          );
+          if (err) {
+            $('#ferr').textContent = err;
+            return;
+          }
+          closeDlg();
+          render();
+        };
+      }
+      function drinkForm(id) {
+        const m = byId(S.menu, id) || {
+          name: '',
+          cat: 'Hot',
+          desc: '',
+          price: '',
+          art: 'latte',
+          active: true,
+          img: '',
+          lines: [{ item: ((S.items || [])[0] || {}).id, qty: '' }],
+        };
+        let img = m.img || '';
+        show(
+          `<h2>${id ? 'Edit drink' : 'Add a drink'}</h2><form class="f" id="drf"><label>Drink name<input name="name" value="${esc(m.name)}" required maxlength="40"></label><label>Price (₱)<input name="price" type="number" step="any" min="0" value="${m.price}" required></label><label>Category<select name="cat">${['Hot', 'Iced', 'Blended', 'Non-coffee'].map((c) => `<option ${c === m.cat ? 'selected' : ''}>${c}</option>`).join('')}</select></label><label>Illustration<select name="art" id="artsel">${ART_STYLES.map((a) => `<option value="${a[0]}" ${a[0] === m.art ? 'selected' : ''}>${a[1]}</option>`).join('')}</select></label>
+        <label class="w">Short description<input name="desc" value="${esc(m.desc)}" maxlength="90"></label>
+        <div class="w" style="display:flex;gap:14px;align-items:center;margin-bottom:12px"><img id="dprev" class="art prev" style="margin:0" src="${img || artURL(m.art)}" alt=""><div><label style="margin-bottom:6px">Or upload a photo<input type="file" id="dimg" accept="image/*" style="padding:6px"></label><button type="button" class="xs" id="dnoimg" ${img ? '' : 'hidden'}>Use the illustration instead</button></div></div>
+        <div class="w"><div class="sub" style="font-size:12px;margin-bottom:6px">Recipe: how much of each ingredient one drink uses, in grams (g), millilitres (mL) or pieces</div><div id="lines">${m.lines.map((l) => lineRow('r', l)).join('')}</div><button type="button" class="sm" data-a="addline" data-k="r">+ Add ingredient</button></div>
+        <label class="w" style="display:flex;gap:8px;align-items:center;margin-top:14px"><input type="checkbox" name="active" style="width:auto;margin:0" ${m.active ? 'checked' : ''}> Show on the customer menu</label><div class="err w" id="ferr"></div><div class="acts w"><button type="button" data-a="close">Cancel</button><button class="pri">Save drink</button></div></form>`,
+          true,
+        );
+        const prev = () => {
+          const p = $('#dprev');
+          p.src = img || artURL($('#artsel').value);
+          p.classList.toggle('photo', !!img);
+          $('#dnoimg').hidden = !img;
+        };
+        prev();
+        $('#artsel').onchange = prev;
+        $('#dnoimg').onclick = () => {
+          img = '';
+          $('#dimg').value = '';
+          prev();
+        };
+        // ---- uploaded photo: shrink it, keep transparency, explain anything that goes wrong ----
+        const saveBtn = $('#drf button.pri');
+        let busy = false;
+        const setBusy = (on) => {
+          busy = on;
+          saveBtn.disabled = on;
+          saveBtn.textContent = on ? 'Preparing photo…' : 'Save drink';
+        };
+        const hasAlpha = (ctx, w, h) => {
+          const d = ctx.getImageData(0, 0, w, h).data;
+          for (let k = 3; k < d.length; k += 16) if (d[k] < 250) return true;
+          return false;
+        };
+        $('#dimg').onchange = (ev) => {
+          const file = ev.target.files[0];
+          $('#ferr').textContent = '';
+          if (!file) return;
+          const fail = (msg) => {
+            setBusy(false);
+            ev.target.value = '';
+            $('#ferr').textContent = msg;
+          };
+          if (!/^image\//.test(file.type) && !/\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(file.name))
+            return fail('That file isn’t a picture. Choose a JPG, PNG or WebP image.');
+          if (file.size > 25e6) return fail('That picture is over 25 MB. Choose a smaller one.');
+          setBusy(true);
+          const url = URL.createObjectURL(file);
+          const im = new Image();
+          im.onload = () => {
+            URL.revokeObjectURL(url);
+            const MAX = 640,
+              k = Math.min(1, MAX / Math.max(im.naturalWidth, im.naturalHeight)),
+              cv = document.createElement('canvas');
+            cv.width = Math.max(1, Math.round(im.naturalWidth * k));
+            cv.height = Math.max(1, Math.round(im.naturalHeight * k));
+            const ctx = cv.getContext('2d');
+            ctx.drawImage(im, 0, 0, cv.width, cv.height);
+            // PNG/WebP/GIF with see-through parts stay PNG; everything else becomes a small JPEG
+            let out =
+              /png|webp|gif/i.test(file.type) && hasAlpha(ctx, cv.width, cv.height)
+                ? cv.toDataURL('image/png')
+                : '';
+            if (!out || out.length > 900000) {
+              const flat = document.createElement('canvas');
+              flat.width = cv.width;
+              flat.height = cv.height;
+              const fx = flat.getContext('2d');
+              fx.fillStyle = '#ffffff';
+              fx.fillRect(0, 0, flat.width, flat.height);
+              fx.drawImage(cv, 0, 0);
+              out = flat.toDataURL('image/jpeg', 0.82);
+            }
+            img = out;
+            setBusy(false);
+            prev();
+          };
+          im.onerror = () => {
+            URL.revokeObjectURL(url);
+            fail(
+              'This picture couldn’t be opened. iPhone HEIC photos don’t work in most browsers, so save it as JPG or PNG first.',
+            );
+          };
+          im.src = url;
+        };
+        $('#lines').addEventListener('input', (e) => e.target.classList.remove('bad'));
+        $('#drf').onsubmit = async (e) => {
+          e.preventDefault();
+          if (busy) return;
+          const f = e.target;
+          // a recipe line with no amount: say which one, and point at it
+          const blank = $$('#lines .ln').find((r) => !(parseFloat(r.querySelector('[name=q]').value) > 0));
+          if (blank) {
+            const nm = blank.querySelector('[name=i]').selectedOptions[0].textContent.split(' · ');
+            $('#ferr').textContent =
+              'Enter how many ' + nm[1] + ' of ' + nm[0] + ' one drink uses (or remove that line).';
+            const q = blank.querySelector('[name=q]');
+            q.classList.add('bad');
+            q.focus();
+            return;
+          }
+          const err = await run(
+            'drinkSave',
+            {
+              id: id || 0,
+              name: f.name.value,
+              price: f.price.value,
+              cat: f.cat.value,
+              art: f.art.value,
+              desc: f.desc.value,
+              active: f.active.checked,
+              image: img,
+              lines: readLines('r'),
+            },
+            id ? 'Drink updated' : 'Drink added',
+          );
+          if (err) {
+            $('#ferr').textContent = err;
+            return;
+          }
+          closeDlg();
+          render();
+        };
+      }
+      function addonForm(id) {
+        const a = byId(S.addons, id) || {
+          name: '',
+          kind: 'extra',
+          price: '',
+          item: ((S.items || [])[0] || {}).id,
+          qty: '',
+          replaces: '',
+          active: true,
+        };
+        const itemOpts = [
+          ['', '—'],
+          ...(S.items || []).map((i) => [i.id, i.name + ' (' + smallUnit(i.unit) + ')']),
+        ];
+        const ai = itemOf(a.item);
+        if (a.qty !== '' && ai) a.qty = q3(a.qty * unitFactor(ai.unit));
+        form(
+          id ? 'Edit drink option' : 'Add a drink option',
+          [
+            { k: 'name', l: 'Option name', ph: 'e.g. Oat milk, Extra shot' },
+            {
+              k: 'kind',
+              l: 'Type',
+              t: 'select',
+              o: [
+                ['extra', 'Add-on (adds an ingredient)'],
+                ['swap', 'Swap (replaces an ingredient)'],
+              ],
+            },
+            { k: 'price', l: 'Extra price (₱)', t: 'number' },
+            { k: 'item', l: 'Inventory item it uses', t: 'select', o: itemOpts.slice(1) },
+            {
+              k: 'qty',
+              l: 'Add-ons: amount per drink',
+              t: 'number',
+              req: false,
+              hint: 'In grams or millilitres, e.g. 18 g of beans for one shot.',
+            },
+            {
+              k: 'replaces',
+              l: 'Swaps: ingredient it replaces',
+              t: 'select',
+              o: itemOpts,
+              hint: 'It uses the same amount the recipe uses.',
+            },
+            {
+              k: 'active',
+              l: 'Offer to customers?',
+              t: 'select',
+              o: [
+                ['1', 'Yes'],
+                ['0', 'No (hidden)'],
+              ],
+            },
+          ],
+          { ...a, active: a.active ? '1' : '0' },
+          (o) => {
+            const it = itemOf(o.item);
+            const qty = (parseFloat(o.qty) || 0) / unitFactor(it ? it.unit : '');
+            return run('addonSave', { id: id || 0, ...o, qty }, id ? 'Option updated' : 'Option added');
+          },
+          'Options show up when someone adds a drink. A swap only appears on drinks whose recipe has the ingredient it replaces.',
+        );
+      }
+      function itemForm(id) {
+        const i = byId(S.items, id) || {
+          name: '',
+          cat: '',
+          unit: 'kg',
+          pack: 'sack',
+          size: '',
+          min: 1,
+          sup: '',
+        };
+        const fields = [
+          { k: 'name', l: 'Item name' },
+          { k: 'cat', l: 'Category (Coffee, Dairy…)', req: false },
+          { k: 'pack', l: 'Comes in a…', list: 'packlist', ph: 'sack, carton, box…' },
+          { k: 'size', l: 'How much is in one', t: 'number', ph: 'e.g. 5' },
+          {
+            k: 'unit',
+            l: 'Unit',
+            t: 'select',
+            o: [
+              ['kg', 'kg'],
+              ['g', 'g'],
+              ['L', 'L'],
+              ['mL', 'mL'],
+              ['pcs', 'pcs'],
+            ],
+          },
+          { k: 'min', l: 'Alert when below (packs)', t: 'number' },
+          {
+            k: 'sup',
+            l: 'Usual supplier',
+            t: 'select',
+            o: [['', '—'], ...(S.suppliers || []).map((s) => [s.id, s.name])],
+          },
+        ];
+        if (!id) fields.push({ k: 'openPacks', l: 'Packs on hand now', t: 'number', req: false, ph: '0' });
+        form(
+          id ? 'Edit item' : 'Add inventory item',
+          fields,
+          i,
+          (o) => run('itemSave', { id: id || 0, ...o }, id ? 'Item updated' : 'Item added'),
+          id
+            ? 'To change how much is on hand, staff use <b>Stock → Add / Remove</b> so it’s recorded.'
+            : 'Example: Espresso Beans come in a <b>sack</b> of <b>5 kg</b>.',
+        );
+      }
+      function supForm(id) {
+        const s = byId(S.suppliers, id) || { name: '', contact: '', phone: '', addr: '', status: 'active' };
+        form(
+          id ? 'Edit supplier' : 'Add supplier',
+          [
+            { k: 'name', l: 'Supplier name', w: 1 },
+            { k: 'contact', l: 'Contact person', req: false },
+            { k: 'phone', l: 'Phone', req: false },
+            { k: 'addr', l: 'Address', w: 1, req: false },
+            {
+              k: 'status',
+              l: 'Status',
+              t: 'select',
+              o: [
+                ['active', 'Active'],
+                ['inactive', 'Inactive'],
+              ],
+            },
+          ],
+          s,
+          (o) => run('supplierSave', { id: id || 0, ...o }, 'Supplier saved'),
+        );
+      }
+      function userForm(id) {
+        const u = byId(S.users, id) || { name: '', user: '', role: 'staff' },
+          self = u.id === S.me.id;
+        form(
+          id ? 'Edit account' : 'Add account',
+          [
+            { k: 'name', l: 'Display name' },
+            { k: 'user', l: 'Username' },
+            { k: 'pass', l: id ? 'New password (leave blank to keep)' : 'Password', t: 'password', req: !id },
+            {
+              k: 'role',
+              l: 'Role',
+              t: 'select',
+              o: self
+                ? [['admin', 'Admin (you)']]
+                : [
+                    ['customer', 'Customer'],
+                    ['staff', 'Staff'],
+                    ['admin', 'Admin'],
+                  ],
+            },
+          ],
+          { ...u, pass: '' },
+          (o) => run('userSave', { id: id || 0, ...o }, 'Account saved'),
+        );
+      }
+      function voucherForm(id) {
+        const v = byId(S.vouchers, id) || { code: '', desc: '', type: 'amt', val: 10, min: 0, first: false };
+        form(
+          id ? 'Edit voucher' : 'Add voucher',
+          [
+            { k: 'code', l: 'Code' },
+            {
+              k: 'type',
+              l: 'Discount type',
+              t: 'select',
+              o: [
+                ['amt', 'Peso amount (₱)'],
+                ['pct', 'Percent (%)'],
+              ],
+            },
+            { k: 'val', l: 'Discount value', t: 'number' },
+            { k: 'min', l: 'Minimum spend (₱)', t: 'number' },
+            { k: 'desc', l: 'What customers see', w: 1 },
+            {
+              k: 'first',
+              l: 'First order only?',
+              t: 'select',
+              o: [
+                ['', 'No'],
+                ['1', 'Yes'],
+              ],
+            },
+          ],
+          { ...v, first: v.first ? '1' : '' },
+          (o) => run('voucherSave', { id: id || 0, ...o, first: !!o.first }, 'Voucher saved'),
+        );
+      }
+      function itemRequestForm() {
+        form(
+          'Request a new inventory item',
+          [
+            { k: 'name', l: 'Item name', ph: 'e.g. Hazelnut Syrup' },
+            { k: 'category', l: 'Category', req: false, ph: 'Syrup' },
+            { k: 'pack', l: 'Comes in a…', list: 'packlist', ph: 'bottle' },
+            { k: 'size', l: 'How much is in one', t: 'number', ph: '0.75' },
+            {
+              k: 'unit',
+              l: 'Unit',
+              t: 'select',
+              o: [
+                ['kg', 'kg'],
+                ['g', 'g'],
+                ['L', 'L'],
+                ['mL', 'mL'],
+                ['pcs', 'pcs'],
+              ],
+            },
+            { k: 'min', l: 'Alert when below (packs)', t: 'number' },
+            { k: 'reason', l: 'Why do we need it?', w: 1, req: false },
+          ],
+          { name: '', category: '', pack: 'bottle', size: '', unit: 'L', min: 1, reason: '' },
+          (o) =>
+            run('requestCreate', { kind: 'item', ...o }, (d) => 'Request for ' + d.label + ' sent to admin'),
+          'Only an admin can add items to the inventory. They’ll see this in their Requests.',
+        );
+      }
+      // scanning a member QR with the camera (works in Chrome on Android, Mac and ChromeOS)
+      let SCAN_STREAM = null;
+      async function scanDlg() {
+        if (!('BarcodeDetector' in window) || !navigator.mediaDevices) {
+          show(
+            `<h2>Scan member QR</h2><div class="explain">This browser can’t scan QR codes with the camera. Type the code under the customer’s QR instead (it looks like <b>BRWD-XXXX-XXXX</b>).</div><div class="acts"><button class="pri" data-a="close">OK</button></div>`,
+          );
+          return;
+        }
+        show(
+          `<h2>Scan member QR</h2><video id="scanv" playsinline muted class="scanv"></video><p class="sub">Point the camera at the customer’s QR code.</p><div class="err" id="scanerr"></div><div class="acts"><button data-a="close">Cancel</button></div>`,
+        );
+        ON_CLOSE = () => {
+          if (SCAN_STREAM) {
+            SCAN_STREAM.getTracks().forEach((t) => t.stop());
+            SCAN_STREAM = null;
+          }
+        };
+        try {
+          SCAN_STREAM = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+          const v = $('#scanv');
+          v.srcObject = SCAN_STREAM;
+          await v.play();
+          const det = new BarcodeDetector({ formats: ['qr_code'] });
+          const tick = async () => {
+            if (!SCAN_STREAM) return;
+            try {
+              const codes = await det.detect(v);
+              if (codes.length) {
+                const val = codes[0].rawValue.replace(/^BRWD:MEMBER:/, '');
+                closeDlg();
+                F.member = val;
+                findMember();
+                return;
+              }
+            } catch (e) {}
+            setTimeout(tick, 250);
+          };
+          tick();
+        } catch (e) {
+          const el = $('#scanerr');
+          if (el) el.textContent = 'Couldn’t open the camera. Allow camera access, or type the code instead.';
+        }
+      }
+      async function findMember() {
+        const r = await api('memberLookup', { code: F.member }, true);
+        if (!r.ok) {
+          MEMBER = null;
+          toast(r.error);
+          render();
+          return;
+        }
+        MEMBER = r.data;
+        F.member = r.data.code;
+        render();
+        toast('Linked ' + r.data.name + '’s member account');
+      }
+
+      // ====================================================================
+      // 15. BUTTON ACTIONS
+      // Where: every button with a data-a="..." attribute
+      // One click handler. Guests are asked to log in for locked actions;
+      // everything else goes to the server, which checks the role again.
+      // ====================================================================
+      const GUEST_LOCKED = { add: 'add', cart: 'cart', redeem: 'redeem' };
+      document.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-a]');
+        if (!b || b.disabled) return;
+        const a = b.dataset.a,
+          id = b.dataset.id;
+        if (role() === 'guest' && GUEST_LOCKED[a]) {
+          askLogin(GUEST_LOCKED[a], () => act(a, id, b));
+          return;
+        }
+        act(a, id, b);
+      });
+      const refOf = (k, id) =>
+        k === 'order'
+          ? (byId(S.orders, id) || {}).no
+          : k === 'purchase'
+            ? (byId(S.purchases, id) || {}).no
+            : 'this stock change';
+      async function act(a, id, b) {
+        switch (a) {
+          // ---- general ----
+          case 'close':
+            closeDlg();
+            break;
+          case 'guest':
+            try {
+              sessionStorage.setItem(GKEY, '1');
+            } catch (x) {}
+            toast('Browsing as a guest');
+            go('menu');
+            break;
+          case 'exitguest':
+            exitGuest();
+            break;
+          case 'signin':
+          case 'signup':
+            askLogin(id || '', null, a === 'signup' ? 'up' : 'in');
+            break;
+          case 'amode': {
+            const f = $('#authf');
+            if (f) {
+              AUTH.user = f.user.value;
+              if (f.name) AUTH.name = f.name.value;
+            }
+            AUTH.mode = id;
+            AUTH.err = '';
+            authDraw();
+            const i = (($('#dlg').open ? $('#dlg') : $('#authbox')) || document).querySelector('input');
+            if (i) i.focus();
+            break;
+          }
+          case 'signout':
+            if (role() === 'customer') signOutDlg();
+            else signOut();
+            break;
+          case 'signout-cancel':
+            signOut();
+            break;
+          case 'gomyorders':
+            closeDlg();
+            go('myorders');
+            break;
+          // ---- customer ----
+          case 'scroll': {
+            const g = $('#menu-grid');
+            if (g) g.scrollIntoView({ behavior: 'smooth' });
+            break;
+          }
+          case 'mcat':
+            MCAT = id;
+            render();
+            break;
+          case 'myqr':
+            myQrDlg();
+            break;
+          case 'add':
+            if (!FUL.chosen) modeDlg(id);
+            else customizeDlg(id, 'cart');
+            break;
+          case 'setmode':
+            setMode(id);
+            if (b.dataset.next) customizeDlg(b.dataset.next, 'cart');
+            else render();
+            break;
+          case 'czinc':
+            CZ.qty = Math.min(20, CZ.qty + 1);
+            czTotal();
+            break;
+          case 'czdec':
+            CZ.qty = Math.max(1, CZ.qty - 1);
+            czTotal();
+            break;
+          case 'czadd':
+            czAdd();
+            break;
+          case 'dec': {
+            const i = CART.lines.map((l) => String(l.drink)).lastIndexOf(String(id));
+            if (i < 0) break;
+            CART.lines[i].qty--;
+            if (CART.lines[i].qty <= 0) CART.lines.splice(i, 1);
+            await cartChanged();
+            break;
+          }
+          case 'linc': {
+            const l = CART.lines[id],
+              m = menuOf(l.drink);
+            if (drinkCount(CART.lines, l.drink) + 1 > m.max) {
+              toast('Sorry, that’s all we can make right now.');
+              break;
+            }
+            l.qty++;
+            await cartChanged();
+            break;
+          }
+          case 'ldec': {
+            const l = CART.lines[id];
+            l.qty--;
+            if (l.qty <= 0) CART.lines.splice(Number(id), 1);
+            await cartChanged();
+            break;
+          }
+          case 'cart':
+            cartDlg();
+            break;
+          case 'ful':
+            setMode(id);
+            cartDlg();
+            break;
+          case 'vapply':
+            CART.voucher = ($('#vc').value || '').trim().toUpperCase();
+            await cartChanged();
+            break;
+          case 'vpick':
+            CART.voucher = CART.voucher === id ? '' : id;
+            await cartChanged();
+            break;
+          case 'reward':
+            CART.reward = CART.reward === id ? '' : id;
+            await cartChanged();
+            break;
+          case 'vuse':
+            CART.voucher = id;
+            await cartChanged();
+            toast(id + ' will be applied at checkout');
+            break;
+          case 'userw':
+            closeDlg();
+            CART.reward = id;
+            await cartChanged();
+            toast('Free drink will be applied to your next order');
+            break;
+          case 'checkout':
+            checkout();
+            break;
+          case 'mycancel': {
+            const o = byId(S.orders, id);
+            confirmDlg({
+              title: 'Cancel ' + o.no + '?',
+              body: 'The café hasn’t started making it yet, so you can still cancel. Any voucher or free-drink code you used goes back to your account.',
+              no: 'Keep order',
+              yes: 'Cancel order',
+              cls: 'danger',
+              ok: () => run('cancelMyOrder', { id }, 'Order cancelled'),
+            });
+            break;
+          }
+          case 'redeem': {
+            const r = await api('redeem');
+            if (!r.ok) break;
+            render();
+            show(
+              `<h2>Free drink unlocked!</h2><div class="big" style="margin:8px 0 12px">${esc(r.data.code)}</div><p>Pick it in your cart at checkout and your priciest drink is on us.</p><div class="acts"><button data-a="close">Done</button><button class="pri" data-a="userw" data-id="${esc(r.data.code)}">Use on my next order</button></div>`,
+            );
+            break;
+          }
+          // ---- staff: counter ----
+          case 'cadd':
+            customizeDlg(id, 'counter');
+            break;
+          case 'clinc': {
+            const trial = CLINES.map((l) => ({ ...l }));
+            trial[id].qty++;
+            if (staffFits(trial)) {
+              CLINES = trial;
+              render();
+            } else toast('Not enough stock');
+            break;
+          }
+          case 'cldec':
+            CLINES[id].qty--;
+            if (CLINES[id].qty <= 0) CLINES.splice(Number(id), 1);
+            render();
+            break;
+          case 'cclear':
+            CLINES = [];
+            MEMBER = null;
+            F.member = '';
+            render();
+            break;
+          case 'mfind':
+            findMember();
+            break;
+          case 'mscan':
+            scanDlg();
+            break;
+          case 'mclear':
+            MEMBER = null;
+            F.member = '';
+            render();
+            break;
+          case 'cplace': {
+            const r = await api('counterOrder', {
+              lines: CLINES,
+              name: F.cname,
+              pay: F.pay,
+              member: MEMBER ? MEMBER.code : '',
+            });
+            if (!r.ok) break;
+            CLINES = [];
+            F.cname = '';
+            F.member = '';
+            MEMBER = null;
+            notify('Order placed', r.data.no + ' · ' + peso(r.data.total));
+            if (r.data.low.length)
+              setTimeout(() => notify('Check stock', r.data.low.join(', ') + ' running low', 'bad'), 400);
+            render();
+            break;
+          }
+          // ---- staff: orders ----
+          case 'ordf':
+            F.ord = id;
+            render();
+            break;
+          case 'snext': {
+            const r = await api('orderNext', { id });
+            if (r.ok) {
+              toast(
+                r.data.no +
+                  ' → ' +
+                  statusLabel({ status: r.data.status, fulfil: (byId(S.orders, id) || {}).fulfil }) +
+                  (r.data.pts ? ' · +' + r.data.pts + ' points' : ''),
+              );
+              render();
+            }
+            break;
+          }
+          case 'scancel': {
+            const x = byId(S.orders, id);
+            confirmDlg({
+              title: 'Cancel order ' + x.no + '?',
+              body: `Use <b>Cancel</b> when this order won’t be made, for example if the customer changed their mind.<ul><li>Ingredients go back to stock.</li><li>The order stays in history, marked <b>Cancelled</b>.</li></ul>`,
+              input: { label: 'Reason (optional)', ph: 'e.g. Customer changed their mind' },
+              no: 'Keep order',
+              yes: 'Cancel order',
+              cls: 'danger',
+              ok: (r) => run('orderCancel', { id, reason: r }, x.no + ' cancelled'),
+            });
+            break;
+          }
+          case 'askrev': {
+            const k = b.dataset.k,
+              ref = refOf(k, id);
+            confirmDlg({
+              title: 'Ask admin to reverse ' + ref + '?',
+              body: `Only an admin can reverse a record. The admin will see your request and either approve it (the record is reversed and its stock is put back) or decline it with a note.`,
+              input: { label: 'What’s wrong with it?', ph: 'e.g. Rang it up twice', req: true },
+              no: 'Go back',
+              yes: 'Send request',
+              ok: (r) =>
+                run(
+                  'requestCreate',
+                  { kind: 'reversal', refKind: k, refId: id, reason: r },
+                  'Request sent to admin',
+                ),
+            });
+            break;
+          }
+          case 'reqitem':
+            itemRequestForm();
+            break;
+          // ---- staff: stock + purchases ----
+          case 'stockf':
+            F.stock = F.stock === id && id !== 'all' ? 'all' : id;
+            render();
+            break;
+          case 'adj':
+            adjForm(id, +b.dataset.d);
+            break;
+          case 'pof':
+            F.po = id;
+            render();
+            break;
+          case 'poopen':
+            OPEN = OPEN === id ? null : id;
+            render();
+            break;
+          case 'ponew':
+            poForm();
+            break;
+          case 'poedit':
+            poForm(id);
+            break;
+          case 'potransit':
+            if ((await api('purchaseTransit', { id })).ok) render();
+            break;
+          case 'porecv': {
+            const r = await api('purchaseReceive', { id });
+            if (r.ok) {
+              notify('Delivery received', r.data.no + ' · stock updated');
+              render();
+            }
+            break;
+          }
+          case 'pocancel': {
+            const o = byId(S.purchases, id);
+            confirmDlg({
+              title: 'Cancel purchase ' + o.no + '?',
+              body: `Use <b>Cancel</b> when this purchase won’t arrive or was called off.<ul><li>Nothing is added to stock.</li><li>It stays in history, marked <b>Cancelled</b>.</li></ul>`,
+              input: { label: 'Reason (optional)', ph: 'e.g. Supplier out of stock' },
+              no: 'Keep purchase',
+              yes: 'Cancel purchase',
+              cls: 'danger',
+              ok: (r) => run('purchaseCancel', { id, reason: r }, o.no + ' cancelled'),
+            });
+            break;
+          }
+          case 'addline':
+            $('#lines').insertAdjacentHTML(
+              'beforeend',
+              lineRow(b.dataset.k, {
+                item: ((S.items || [])[0] || {}).id,
+                qty: b.dataset.k === 'r' ? '' : 1,
+                cost: '',
+              }),
+            );
+            if ($('#dlg').oninput) $('#dlg').oninput();
+            break;
+          case 'rmline':
+            b.closest('.ln').remove();
+            if ($('#dlg').oninput) $('#dlg').oninput();
+            break;
+          // ---- admin: requests + records ----
+          case 'reqyes': {
+            const q = byId(S.requests, id);
+            confirmDlg({
+              title:
+                q.kind === 'reversal'
+                  ? 'Approve and reverse ' + q.refNo + '?'
+                  : 'Approve and add ' + q.refNo + '?',
+              body:
+                q.kind === 'reversal'
+                  ? `<b>${esc(q.by)}</b> says: “${esc(q.reason)}”<ul><li>The record is reversed and taken out of history and totals.</li><li>The stock it moved is put back${q.refKind === 'order' ? ', and any points it earned are taken back' : ''}.</li></ul>`
+                  : `<b>${esc(q.by)}</b> wants <b>${esc(q.refNo)}</b> (${esc(q.data.pack)} of ${q3(q.data.size)} ${esc(q.data.unit)}).${q.reason ? ' “' + esc(q.reason) + '”' : ''}<ul><li>It’s added to Inventory items with 0 on hand. Staff can then record a purchase.</li></ul>`,
+              input: {
+                label: 'Note to ' + q.by + ' (optional)',
+                ph: 'Your note',
+                choices:
+                  q.kind === 'reversal'
+                    ? [
+                        'Approved. Thanks for flagging it.',
+                        'Approved. Please double-check before saving next time.',
+                        'Approved. The duplicate is removed.',
+                      ]
+                    : ['Approved. Please record a purchase for it.', 'Approved. Added to the inventory.'],
+              },
+              no: 'Go back',
+              yes: q.kind === 'reversal' ? 'Approve & reverse' : 'Approve & add',
+              cls: q.kind === 'reversal' ? 'grave' : 'pri',
+              ok: (n) => run('requestResolve', { id, approve: true, note: n }, 'Request approved'),
+            });
+            break;
+          }
+          case 'reqno': {
+            const q = byId(S.requests, id);
+            confirmDlg({
+              title: 'Decline ' + q.by + '’s request?',
+              body: 'Nothing changes. They’ll see your note on their My requests page.',
+              input: {
+                label: 'Note to ' + q.by,
+                ph: 'Your note',
+                req: true,
+                choices:
+                  q.kind === 'reversal'
+                    ? [
+                        'Declined. The record looks correct.',
+                        'Declined. Please add more details and ask again.',
+                        'Declined. Let’s talk about this first.',
+                      ]
+                    : [
+                        'Declined. We won’t stock this item.',
+                        'Declined. Please add more details and ask again.',
+                        'Declined. Let’s talk about this first.',
+                      ],
+              },
+              no: 'Go back',
+              yes: 'Decline',
+              cls: 'danger',
+              ok: (n) => run('requestResolve', { id, approve: false, note: n }, 'Request declined'),
+            });
+            break;
+          }
+          case 'recf':
+            F.rec = id;
+            render();
+            break;
+          case 'reverse': {
+            const k = b.dataset.k,
+              ref = refOf(k, id);
+            confirmDlg({
+              title: 'Reverse ' + ref + '?',
+              body: `Use <b>Reverse</b> only when the record itself is wrong: a duplicate, a test or a mistake.<ul><li>It’s taken out of history and totals.</li><li>The stock it moved is put back${k === 'order' ? ', and any points it earned are taken back' : ''}.</li><li>It moves to <b>Records → Reversed</b>.</li></ul>`,
+              input: { label: 'Reason', ph: 'e.g. Entered twice', req: true },
+              no: 'Keep record',
+              yes: 'Reverse record',
+              cls: 'grave',
+              ok: (r) => run('reverseRecord', { kind: k, id, reason: r }, 'Reversed ' + ref),
+            });
+            break;
+          }
+          case 'rdel':
+            confirmDlg({
+              title: 'Delete this record permanently?',
+              body: 'It disappears from BRWD. completely, including the Records page. <b>This can’t be undone.</b> The activity log keeps a line saying you deleted it.',
+              no: 'Keep it',
+              yes: 'Delete permanently',
+              cls: 'grave',
+              ok: () => run('deleteRecord', { kind: b.dataset.k, id }, 'Deleted'),
+            });
+            break;
+          case 'reset':
+            confirmDlg({
+              title: 'Reset all demo data?',
+              body: 'Every order, purchase, account and change goes back to the starting demo. <b>This can’t be undone.</b>',
+              yes: 'Reset everything',
+              cls: 'grave',
+              ok: async () => {
+                const err = await run('resetDemo', {}, 'Demo data restored');
+                if (!err) setTimeout(route, 0);
+                return err;
+              },
+            });
+            break;
+          // ---- admin: catalog + accounts ----
+          case 'dnew':
+            drinkForm();
+            break;
+          case 'dedit':
+            drinkForm(id);
+            break;
+          case 'dtoggle':
+            if ((await api('drinkToggle', { id })).ok) render();
+            break;
+          case 'ddel': {
+            const m = menuOf(id);
+            confirmDlg({
+              title: 'Delete ' + m.name + '?',
+              body: 'It’s removed from the menu and the counter. Past orders keep their details. <b>This can’t be undone.</b> To take it off the menu for now, use <b>Hide from menu</b> instead.',
+              yes: 'Delete drink',
+              cls: 'grave',
+              ok: () => run('drinkDelete', { id }, 'Drink deleted'),
+            });
+            break;
+          }
+          case 'anew':
+            addonForm();
+            break;
+          case 'aedit':
+            addonForm(id);
+            break;
+          case 'adel': {
+            const x = byId(S.addons, id);
+            confirmDlg({
+              title: 'Delete option ' + x.name + '?',
+              body: 'Customers won’t be able to pick it any more. Past orders keep it in their details.',
+              yes: 'Delete option',
+              cls: 'grave',
+              ok: () => run('addonDelete', { id }, 'Option deleted'),
+            });
+            break;
+          }
+          case 'inew':
+            itemForm();
+            break;
+          case 'iedit':
+            itemForm(id);
+            break;
+          case 'idel': {
+            const i = itemOf(id);
+            confirmDlg({
+              title: 'Delete ' + i.name + '?',
+              body: 'The item and its stock count are removed. <b>This can’t be undone.</b>',
+              yes: 'Delete item',
+              cls: 'grave',
+              ok: () => run('itemDelete', { id }, 'Item deleted'),
+            });
+            break;
+          }
+          case 'snew':
+            supForm();
+            break;
+          case 'supedit':
+            supForm(id);
+            break;
+          case 'supdel': {
+            const s = byId(S.suppliers, id);
+            confirmDlg({
+              title: 'Delete ' + s.name + '?',
+              body: 'Items and purchases that used this supplier will show “—”. To stop using them for now, set them to <b>Inactive</b> instead.',
+              yes: 'Delete supplier',
+              cls: 'grave',
+              ok: () => run('supplierDelete', { id }, 'Supplier deleted'),
+            });
+            break;
+          }
+          case 'vnew':
+            voucherForm();
+            break;
+          case 'vedit':
+            voucherForm(id);
+            break;
+          case 'vdel': {
+            const v = byId(S.vouchers, id);
+            confirmDlg({
+              title: 'Delete voucher ' + v.code + '?',
+              body: 'Customers won’t be able to use it any more.',
+              yes: 'Delete voucher',
+              cls: 'grave',
+              ok: () => run('voucherDelete', { id }, 'Voucher deleted'),
+            });
+            break;
+          }
+          case 'accf':
+            F.acc = id;
+            render();
+            break;
+          case 'unew':
+            userForm();
+            break;
+          case 'uedit':
+            userForm(id);
+            break;
+          case 'udel': {
+            const u = byId(S.users, id);
+            confirmDlg({
+              title: 'Delete @' + u.user + '?',
+              body: `${esc(u.name)} won’t be able to log in any more. Their past orders stay in the records.`,
+              yes: 'Delete account',
+              cls: 'grave',
+              ok: () => run('userDelete', { id }, 'Account deleted'),
+            });
+            break;
+          }
+        }
+      }
+
+      // ====================================================================
+      // 16. TYPING, LIVE UPDATES, THEME & START-UP
+      // Where: runs once when the page opens
+      // Search boxes, checking the database every few seconds for changes
+      // made on other devices, the light/dark switch, and starting the app.
+      // ====================================================================
+      document.addEventListener('input', (e) => {
+        const f = e.target.dataset && e.target.dataset.f;
+        if (!f) return;
+        F[f] = e.target.value;
+        if (f === 'stk' || f === 'ordq' || f === 'recq') render();
+      });
+      document.addEventListener('change', (e) => {
+        const f = e.target.dataset && e.target.dataset.f;
+        if (f === 'pay') F.pay = e.target.value;
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.target.dataset && e.target.dataset.f === 'member') {
+          e.preventDefault();
+          findMember();
+        }
+      });
+
+      // check for changes every 4 seconds; redraw unless someone is typing or a pop-up is open
+      let PENDING = false;
+      setInterval(async () => {
+        if (!BACKEND || BUSY || document.hidden) return;
+        if (!(await refresh())) return;
+        const ae = document.activeElement,
+          typing = ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName);
+        if ($('#dlg').open || typing) PENDING = true;
+        else route();
+      }, 4000);
+
+      function syncThemeBtn() {
+        const d = document.documentElement.dataset.theme === 'dark',
+          b = $('#themebtn');
+        b.setAttribute('aria-label', d ? 'Switch to light mode' : 'Switch to dark mode');
+        b.title = d ? 'Light mode' : 'Dark mode';
+      }
+      $('#themebtn').addEventListener('click', () => {
+        const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        document.documentElement.dataset.theme = t;
+        try {
+          localStorage.setItem('brwd-theme', t);
+        } catch (e) {}
+        syncThemeBtn();
+      });
+      syncThemeBtn();
+
+      (async function start() {
+        try {
+          BACKEND = await serverBackend();
+        } catch (e) {
+          try {
+            BACKEND = await previewBackend();
+            const c = $('#modechip');
+            c.hidden = false;
+            c.textContent = 'Preview mode · data is saved in this browser';
+          } catch (x) {
+            $('#app').innerHTML =
+              `<div class="card" style="max-width:560px;margin:60px auto;text-align:center"><h2 style="margin-top:0">Start the BRWD. server first</h2><p class="sub">This page needs its database. In the BRWD. folder, open a terminal and run:</p><p><code class="code">npm start</code></p><p class="sub">Then open <b>http://localhost:3000</b> in your browser.</p></div>`;
+            return;
+          }
+        }
+        await refresh(true);
+        addEventListener('hashchange', route);
+        route();
+      })();
+    </script>
+  </body>
+</html>

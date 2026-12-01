@@ -1,0 +1,15 @@
+{
+  "name": "brwd",
+  "version": "2.0.0",
+  "description": "BRWD. Coffee House: online ordering and cafe inventory system (Node + SQLite)",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning server.js",
+    "reset": "node -e \"require('fs').rmSync('data/brwd.db',{force:true});console.log('Database deleted. Run npm start for fresh demo data.')\""
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "UNLICENSED"
+}
